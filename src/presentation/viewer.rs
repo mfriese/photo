@@ -396,18 +396,21 @@ fn centered_preview(ui: &mut egui::Ui, image: egui::Image<'_>) -> egui::Response
 
 impl super::Suite {
     /// A photo opened from Diary needs photo navigation while Diary remains selected behind it.
-    pub(super) fn viewer_items(&self, visible: &[usize]) -> Vec<usize> {
-        if let Some(index) = self.selected
-            && !visible.contains(&index)
+    pub(super) fn viewer_items<'a>(&self, visible: &'a [usize]) -> std::borrow::Cow<'a, [usize]> {
+        let Some(index) = self.selected else {
+            return std::borrow::Cow::Borrowed(&[]);
+        };
+        if !visible.contains(&index)
             && let Some(media) = self.items.get(index).filter(|media| media.is_photo())
         {
-            crate::application::visible(&self.items, "", Some(media.group()), false)
+            std::borrow::Cow::Owned(crate::application::visible(
+                &self.items,
+                "",
+                Some(media.group()),
+                false,
+            ))
         } else {
-            visible
-                .iter()
-                .copied()
-                .filter(|&index| self.items.get(index).is_some_and(|media| !media.is_audio()))
-                .collect()
+            std::borrow::Cow::Borrowed(visible)
         }
     }
 }

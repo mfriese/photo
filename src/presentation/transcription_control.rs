@@ -50,12 +50,17 @@ impl Suite {
         let model_busy = self.transcription.busy() && self.transcription_queue.waiting_for_model();
         let references_busy = self.comments.is_loading();
         let references_wait = self.root.is_some() && !self.comments.is_loaded();
+        let inventory_busy = self
+            .transcription_seen
+            .as_ref()
+            .is_some_and(|inventory| inventory.busy());
         let state = if self.collection.is_loading()
             || self.processing_repeats.pending()
             || model_busy
             || references_busy
             || self.geo_sweep.busy()
             || self.audio_library.busy()
+            || inventory_busy
         {
             Indicator::Busy
         } else if references_wait
@@ -112,6 +117,10 @@ impl Suite {
         crate::options_ui::spacing(ui);
         crate::theme::section_heading(ui, "Verarbeitung");
         let (_done, total, failed) = self.transcription_queue.counts();
+        let inventory_busy = self
+            .transcription_seen
+            .as_ref()
+            .is_some_and(|inventory| inventory.busy());
         let status = if self.root.is_none() {
             "Zum Starten eine Bibliothek öffnen"
         } else if self.collection.is_loading() {
@@ -135,12 +144,20 @@ impl Suite {
             "Whisper-Modell konnte nicht geprüft werden"
         } else if !self.audio_library.error().is_empty() {
             "Audioprüfung benötigt Aufmerksamkeit"
+        } else if self
+            .transcription_seen
+            .as_ref()
+            .is_some_and(|inventory| inventory.error().is_some())
+        {
+            "Queue-Vorbereitung benötigt Aufmerksamkeit"
         } else if !self.audio_library.loaded() {
             "Gespeicherte Audioübersicht wird geladen"
         } else if !self.audio_library.complete() {
             self.audio_library
                 .stage()
                 .map_or("Audioübersicht wird vorbereitet", |s| s.label())
+        } else if inventory_busy {
+            "Audio- und Videodateien für die Queue werden vorbereitet"
         } else if self.geo_sweep.busy() {
             "GPS und Ortszuordnungen werden geprüft"
         } else if !self.transcription_complete && !self.collection.is_loading() {
@@ -182,6 +199,7 @@ impl Suite {
         };
         ui.add_space(4.);
         let busy = self.audio_library.busy()
+            || inventory_busy
             || self.geo_sweep.busy()
             || self.collection.is_loading()
             || self.transcription_queue.busy()
@@ -190,9 +208,14 @@ impl Suite {
         let paused = self.transcription_queue.mode() != Mode::Running
             || (self.transcription_queue.held()
                 && !self.geo_sweep.busy()
-                && !self.audio_library.busy())
+                && !self.audio_library.busy()
+                && !inventory_busy)
             || references_wait;
         let attention = !self.audio_library.error().is_empty()
+            || self
+                .transcription_seen
+                .as_ref()
+                .is_some_and(|inventory| inventory.error().is_some())
             || !self.transcription_queue.error().is_empty()
             || !self.transcription.error().is_empty()
             || !self.geo_sweep.error().is_empty()
@@ -240,6 +263,13 @@ impl Suite {
         }
         if !audio_warnings.is_empty() {
             errors.push(("Audiodateien", audio_warnings.as_str()));
+        }
+        if let Some(error) = self
+            .transcription_seen
+            .as_ref()
+            .and_then(|inventory| inventory.error())
+        {
+            errors.push(("Queue-Vorbereitung", error));
         }
         if let Some(warning) = &self.geo_sweep.progress().data_warning {
             errors.push(("Offline-Geodaten", warning.as_str()));
@@ -370,6 +400,7 @@ impl Suite {
                     &self.geo_sweep,
                     &self.transcription_queue,
                     &self.transcription,
+                    self.transcription_seen.as_ref(),
                 );
                 let height = (ui.ctx().content_rect().height() - 288.).max(100.);
                 let scope = egui::Id::new(("queue_cards", self.root.as_ref()));
@@ -491,6 +522,10 @@ impl Suite {
             let can_retry = self.root.is_some()
                 && (!self.audio_library.error().is_empty()
                     || !self.audio_library.snapshot().warnings.is_empty()
+                    || self
+                        .transcription_seen
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.error().is_some())
                     || !self.transcription_queue.error().is_empty()
                     || !self.transcription.error().is_empty()
                     || failed > 0
@@ -510,6 +545,13 @@ impl Suite {
                     || !self.audio_library.snapshot().warnings.is_empty()
                 {
                     self.audio_library.retry();
+                }
+                if self
+                    .transcription_seen
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.error().is_some())
+                {
+                    self.transcription_seen = None;
                 }
                 processing::control(
                     Control::Retry,
@@ -778,6 +820,7 @@ mod tests {
             &suite.geo_sweep,
             &suite.transcription_queue,
             &suite.transcription,
+            suite.transcription_seen.as_ref(),
         );
         assert_eq!(rows.len(), 8);
         assert!(

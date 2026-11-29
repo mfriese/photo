@@ -86,6 +86,10 @@ impl Session {
     pub fn sync(&mut self, root: &Path, mut photos: Vec<LibraryFile>) {
         photos.sort();
         photos.dedup();
+        self.sync_prepared(root, photos);
+    }
+    /// Accepts the sorted, unique photo list produced by the inventory preparation worker.
+    pub fn sync_prepared(&mut self, root: &Path, photos: Vec<LibraryFile>) {
         if self.root.as_deref() == Some(root) && self.photos == photos {
             return;
         }

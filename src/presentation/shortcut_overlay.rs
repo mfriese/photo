@@ -57,7 +57,8 @@ impl Suite {
         {
             let enabled = match binding.id {
                 "viewer_previous" | "viewer_next" => {
-                    let visible = self.viewer_items(&self.visible());
+                    let gallery_visible = self.visible();
+                    let visible = self.viewer_items(&gallery_visible);
                     let position = self
                         .selected
                         .and_then(|selected| visible.iter().position(|index| *index == selected));

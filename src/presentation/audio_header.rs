@@ -13,6 +13,9 @@ pub(super) struct AudioHeader {
     gallery_photo_paths: Option<Vec<std::path::PathBuf>>,
     gallery_root: Option<std::path::PathBuf>,
     gallery_visible_indices: Option<Vec<usize>>,
+    gallery_visible_len: Option<usize>,
+    gallery_items_len: usize,
+    gallery_simple_projection: bool,
     gallery_comment_audio: std::collections::BTreeSet<crate::domain::tags::LibraryFile>,
 }
 #[derive(Default)]
@@ -301,11 +304,60 @@ impl super::Suite {
         let Some(root) = &self.root else {
             return;
         };
+        let simple_projection = self.group.is_none()
+            && self.query.is_empty()
+            && !self.videos_only
+            && self.tag_view.filters.is_empty()
+            && self.place_filter.selected.is_empty();
         let projection_changed = visible.is_some_and(|indices| {
             self.audio_header.gallery_root.as_deref() != Some(root.as_path())
-                || self.audio_header.gallery_visible_indices.as_deref() != Some(indices)
+                || self.audio_header.gallery_simple_projection != simple_projection
+                || if simple_projection {
+                    self.audio_header.gallery_visible_len != Some(indices.len())
+                        || self.audio_header.gallery_items_len != self.items.len()
+                } else {
+                    self.audio_header.gallery_visible_indices.as_deref() != Some(indices)
+                }
         });
-        if projection_changed {
+        let append_from = (projection_changed
+            && simple_projection
+            && self.audio_header.gallery_simple_projection
+            && self.audio_header.gallery_root.as_deref() == Some(root.as_path())
+            && self.audio_header.gallery_visible_len.is_some()
+            && self.audio_header.gallery_items_len < self.items.len()
+            && self.audio_header.gallery_visible_indices.is_some()
+            && self.audio_header.gallery_photo_paths.is_some())
+        .then_some(self.audio_header.gallery_items_len);
+        if let Some(start) = append_from {
+            let added: Vec<_> = self
+                .items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .filter(|(_, media)| !media.is_audio())
+                .map(|(index, media)| (index, media.clone()))
+                .collect();
+            let added_photos: Vec<_> = added
+                .iter()
+                .filter_map(|(_, media)| media.is_photo().then_some(media.clone()))
+                .collect();
+            if let Some(indices) = &mut self.audio_header.gallery_visible_indices {
+                indices.extend(added.iter().map(|(index, _)| *index));
+            }
+            if let Some(paths) = &mut self.audio_header.gallery_photo_paths {
+                paths.extend(added_photos.iter().map(|photo| photo.path().to_owned()));
+            }
+            self.audio_header.gallery_comment_audio.extend(
+                photosuite_application::diary::comment_audio_for_photos(
+                    root,
+                    &added_photos,
+                    self.comments.catalog(),
+                ),
+            );
+            self.audio_header.gallery_visible_len = visible.map(<[usize]>::len);
+            self.audio_header.gallery_items_len = self.items.len();
+            self.audio_header.gallery_simple_projection = simple_projection;
+        } else if projection_changed {
             let visible_photos: Vec<_> = visible
                 .into_iter()
                 .flatten()
@@ -326,10 +378,15 @@ impl super::Suite {
                     self.comments.catalog(),
                 );
             self.audio_header.gallery_visible_indices = visible.map(<[usize]>::to_vec);
+            self.audio_header.gallery_visible_len = visible.map(<[usize]>::len);
+            self.audio_header.gallery_items_len = self.items.len();
+            self.audio_header.gallery_simple_projection = simple_projection;
             self.audio_header.gallery_root = Some(root.clone());
         } else if visible.is_none() {
             self.audio_header.gallery_root = None;
             self.audio_header.gallery_visible_indices = None;
+            self.audio_header.gallery_visible_len = None;
+            self.audio_header.gallery_items_len = 0;
             self.audio_header.gallery_photo_paths = None;
             self.audio_header.gallery_comment_audio.clear();
         }
@@ -446,6 +503,7 @@ impl super::Suite {
     }
     pub(super) fn invalidate_gallery_audio_filter(&mut self) {
         self.audio_header.gallery_visible_indices = None;
+        self.audio_header.gallery_visible_len = None;
     }
     fn gallery_visible_photos(&self) -> Vec<Media> {
         let Some(paths) = &self.audio_header.gallery_photo_paths else {
@@ -716,6 +774,56 @@ impl super::Suite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_gallery_audio_projection_extends_incrementally_as_media_arrive() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut suite = super::super::layout_tests::test_suite();
+        suite.root = Some("/Fotos".into());
+        suite.videos_only = false;
+        suite.items =
+            vec![Media::from_path("/Fotos/2025/01/one.jpg".into(), "2025/01".into()).unwrap()];
+        let draw = |suite: &mut crate::presentation::Suite| {
+            let visible = suite.unfiltered_visible();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400., 100.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        suite.compact_audio(ui, Some(&visible));
+                    });
+                },
+            );
+        };
+
+        draw(&mut suite);
+        suite
+            .items
+            .push(Media::from_path("/Fotos/2025/01/two.jpg".into(), "2025/01".into()).unwrap());
+        assert_eq!(suite.unfiltered_visible().as_ref(), &[0, 1]);
+        draw(&mut suite);
+        draw(&mut suite);
+
+        assert_eq!(
+            suite.audio_header.gallery_visible_indices.as_deref(),
+            Some(&[0, 1][..])
+        );
+        assert_eq!(
+            suite.audio_header.gallery_photo_paths.as_deref(),
+            Some(
+                &[
+                    std::path::PathBuf::from("/Fotos/2025/01/one.jpg"),
+                    std::path::PathBuf::from("/Fotos/2025/01/two.jpg"),
+                ][..]
+            )
+        );
+    }
+
     #[test]
     fn header_stays_one_compact_row_in_narrow_and_wide_layouts() {
         use crate::domain::diary_timeline::DiaryClip;

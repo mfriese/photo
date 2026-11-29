@@ -38,8 +38,9 @@ impl Maintenance<'_> {
         audio_revision: &mut u64,
     ) -> Update {
         let mut update = Update::default();
-        if let Some(root) = input.root.filter(|_| self.comments.is_loaded())
-            && let Err(error) = (InventorySync {
+        let mut inventory_ready = false;
+        if let Some(root) = input.root.filter(|_| self.comments.is_loaded()) {
+            match (InventorySync {
                 previous: seen,
                 audio: self.audio,
                 geo: self.geo,
@@ -50,23 +51,26 @@ impl Maintenance<'_> {
                 input.items,
                 self.comments.catalog(),
                 input.inventory_complete,
-            )
-        {
-            advance_with_audio(
-                self.audio,
-                self.geo,
-                self.queue,
-                Readiness {
-                    library_open: true,
-                    ..Default::default()
-                },
-                self.model.busy(),
-            );
-            return Update {
-                error: Some(UpdateError::Inventory(error)),
-                pending: self.geo.busy() || self.queue.busy(),
-                ..Default::default()
-            };
+            ) {
+                Ok(ready) => inventory_ready = ready,
+                Err(error) => {
+                    advance_with_audio(
+                        self.audio,
+                        self.geo,
+                        self.queue,
+                        Readiness {
+                            library_open: true,
+                            ..Default::default()
+                        },
+                        self.model.busy(),
+                    );
+                    return Update {
+                        error: Some(UpdateError::Inventory(error)),
+                        pending: self.geo.busy() || self.queue.busy(),
+                        ..Default::default()
+                    };
+                }
+            }
         }
         if self.audio.complete()
             && self.geo.complete()
@@ -99,7 +103,7 @@ impl Maintenance<'_> {
             self.model,
             Readiness {
                 library_open: input.root.is_some(),
-                inventory_complete: input.inventory_complete,
+                inventory_complete: input.inventory_complete && inventory_ready,
                 index_maintenance: input.index_busy,
                 comments_ready: self.comments.is_loaded(),
                 comments_pending: self.comments.has_unsaved() || self.comments.is_saving(),
@@ -121,12 +125,12 @@ impl Maintenance<'_> {
                     .map(UpdateError::Metadata);
                 self.organization
                     .observe_media(root, input.items, input.inventory_complete);
-                *seen = None;
             }
             self.preparation
                 .display_hints(&self.audio.snapshot().durations);
         }
         update.pending = self.repeats.pending()
+            || (input.root.is_some() && self.comments.is_loaded() && !inventory_ready)
             || self.queue.busy()
             || self.geo.busy()
             || self.audio.busy()

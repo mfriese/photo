@@ -586,19 +586,16 @@ impl eframe::App for Suite {
                     self.transcription_complete =
                         !self.collection.is_loading() && collection.unreadable == 0;
                     if !collection.removed.is_empty() {
+                        let removed: std::collections::HashSet<_> =
+                            collection.removed.into_iter().collect();
                         let selected_path = self
                             .selected
                             .and_then(|index| self.items.get(index))
                             .map(|media| media.path().to_owned());
-                        for path in &collection.removed {
+                        for path in &removed {
                             self.known_media.remove(path);
                         }
-                        self.items.retain(|media| {
-                            !collection
-                                .removed
-                                .iter()
-                                .any(|path| path.as_path() == media.path())
-                        });
+                        self.items.retain(|media| !removed.contains(media.path()));
                         self.rebuild_media_indices();
                         self.selected = selected_path.and_then(|path| {
                             self.items.iter().position(|media| media.path() == path)
@@ -618,7 +615,7 @@ impl eframe::App for Suite {
                         self.accept_collection_media(&collection.root, media);
                     }
                     self.status = if collection.unreadable == 0 {
-                        "Bereit".into()
+                        "Bibliothek bereit".into()
                     } else {
                         format!("{} nicht lesbare Einträge", collection.unreadable)
                     };
