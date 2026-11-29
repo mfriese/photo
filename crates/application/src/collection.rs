@@ -8,6 +8,7 @@ use std::{
         mpsc,
     },
 };
+const COLLECTION_BATCH_SIZE: usize = 128;
 struct Request {
     repository: Arc<dyn MediaRepository>,
     root: PathBuf,
@@ -133,8 +134,12 @@ impl CollectionSession {
             let root = request.root;
             match request.repository.cached_media(&root) {
                 Ok(Some(items)) if !items.is_empty() => {
-                    if sender.send(Event::Cached(items)).is_err() {
-                        return;
+                    for batch in items.chunks(COLLECTION_BATCH_SIZE) {
+                        if stop.load(Ordering::Relaxed)
+                            || sender.send(Event::Cached(batch.to_vec())).is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -269,7 +274,7 @@ impl CollectionSession {
         match event {
             Ok(Event::Cached(items)) => {
                 self.progress.cached_snapshot = true;
-                self.progress.media_loaded = items.len();
+                self.progress.media_loaded += items.len();
                 for item in &items {
                     self.cached_paths.insert(item.path().to_owned());
                     let group = item.group();
@@ -548,6 +553,78 @@ mod tests {
         assert_eq!(confirmed, 2);
         assert_eq!(removed, [PathBuf::from("library/2025/stale.jpg")]);
         assert_eq!(session.progress().media_loaded, 2);
+    }
+
+    #[test]
+    fn cached_inventory_is_published_in_ui_sized_batches() {
+        struct Cached {
+            release_scan: AtomicBool,
+        }
+        impl MediaRepository for Cached {
+            fn scan(&self, _: &Path) -> (Vec<Media>, usize) {
+                panic!("partition streaming should be used")
+            }
+            fn cached_media(&self, root: &Path) -> Result<Option<Vec<Media>>, String> {
+                Ok(Some(
+                    (0..300)
+                        .map(|index| {
+                            Media::from_path(
+                                root.join(format!("2026/{index:04}.jpg")),
+                                "2026/01".into(),
+                            )
+                            .unwrap()
+                        })
+                        .collect(),
+                ))
+            }
+            fn partitions(&self, _: &Path) -> Result<Option<Vec<String>>, String> {
+                Ok(Some(vec!["2026".into()]))
+            }
+            fn scan_partition_streaming(
+                &self,
+                _: &Path,
+                _: &str,
+                cancel: &AtomicBool,
+                emit: &mut dyn FnMut(Vec<Media>, usize, usize) -> bool,
+            ) -> bool {
+                while !self.release_scan.load(Ordering::SeqCst) && !cancel.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                !cancel.load(Ordering::Relaxed) && emit(Vec::new(), 0, 300)
+            }
+        }
+
+        let repository = Arc::new(Cached {
+            release_scan: AtomicBool::new(false),
+        });
+        let mut session = CollectionSession::default();
+        session.request(repository.clone(), "library".into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let first = loop {
+            if let Some(result) = session.poll()
+                && !result.as_ref().unwrap().items.is_empty()
+            {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+
+        assert_eq!(first.items.len(), COLLECTION_BATCH_SIZE);
+        assert!(session.is_loading());
+        assert!(session.progress().cached_snapshot);
+        assert_eq!(session.progress().media_loaded, COLLECTION_BATCH_SIZE);
+
+        repository.release_scan.store(true, Ordering::SeqCst);
+        let mut loaded = first.items.len();
+        while session.is_loading() {
+            if let Some(result) = session.poll() {
+                loaded += result.unwrap().items.len();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(loaded, 300);
     }
 
     #[test]
