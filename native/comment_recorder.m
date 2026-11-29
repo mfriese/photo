@@ -190,6 +190,7 @@ static char *PSRecordJSON(id object){NSData *data=[NSJSONSerialization dataWithJ
     [self.capture stopRunning];[self stopMeter];[self removeObservers];self.capture=nil;self.output=nil;
     self.finishWarning=error.localizedDescription?:@"";
     if(self.cancelled){self.capture=nil;self.output=nil;[self cleanup];@synchronized(self){self.phase=@"idle";self.message=@"";}self.keepAlive=nil;return;}
+    @synchronized(self){self.phase=@"converting";self.message=@"Audioaufnahme wird geprüft und zusammengeführt …";}
     AVURLAsset *asset=[AVURLAsset URLAssetWithURL:url options:nil];double duration=CMTimeGetSeconds(asset.duration);
     if(!isfinite(duration)||duration<=0||![asset tracksWithMediaType:AVMediaTypeAudio].count||[asset tracksWithMediaType:AVMediaTypeVideo].count){
         if(self.file){[self restoreMaster:@"Neuer Abschnitt ungültig; bisherige Aufnahme bleibt erhalten."];}
@@ -199,6 +200,7 @@ static char *PSRecordJSON(id object){NSData *data=[NSJSONSerialization dataWithJ
     NSURL *candidate=[self.directory URLByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".m4a"]];
     NSError *failure=nil;self.exporter=PSCommentReplacement(self.file,self.insertion,url,candidate,self.startedAt,&failure);
     if(!self.exporter){[self restoreMaster:failure.localizedDescription?:@"Abschnitt konnte nicht eingefügt werden; bisherige Aufnahme bleibt erhalten."];return;}
+    @synchronized(self){self.phase=@"converting";self.message=@"Audiospur wird zusammengeführt …";}
     NSUInteger generation=self.generation;AVAssetExportSession *exporter=self.exporter;
     [exporter exportAsynchronouslyWithCompletionHandler:^{dispatch_async(self.queue,^{
         if(self.cancelled||self.generation!=generation)return;
@@ -222,7 +224,7 @@ char *photosuite_comment_devices(void){@autoreleasepool{
 int photosuite_comment_start(void *pointer,const char *device){@autoreleasepool{PSCommentRecorder *r=(__bridge PSCommentRecorder *)pointer;@synchronized(r){if(![r.phase isEqualToString:@"idle"]&&![r.phase isEqualToString:@"ready"]&&![r.phase isEqualToString:@"error"])return 1;}[r start:device?[NSString stringWithUTF8String:device]:@""];return 0;}}
 void photosuite_comment_command(void *pointer,int command){[(__bridge PSCommentRecorder *)pointer command:command];}
 char *photosuite_comment_snapshot(void *pointer){@autoreleasepool{PSCommentRecorder *r=(__bridge PSCommentRecorder *)pointer;@synchronized(r){
-    return PSRecordJSON(@{@"phase":r.phase?:@"idle",@"message":r.message?:@"",@"seconds":@(r.seconds),@"position":@(r.cursor),@"edit_failed":@(r.editFailed),@"wave_start":@(r.waveStart),@"wave_span":@32.,@"level":@(r.level),@"peak":@(r.peak),@"wave":r.wave.copy?:@[],@"playing":@(r.preview.isPlaying),@"id":r.identifier?:@"",@"recorded_at":r.startedAt?:@"",@"path":[r.phase isEqualToString:@"ready"]?r.file.path?:@"":@""});
+    return PSRecordJSON(@{@"phase":r.phase?:@"idle",@"message":r.message?:@"",@"seconds":@(r.seconds),@"position":@(r.cursor),@"progress":@(r.exporter?r.exporter.progress:0),@"edit_failed":@(r.editFailed),@"wave_start":@(r.waveStart),@"wave_span":@32.,@"level":@(r.level),@"peak":@(r.peak),@"wave":r.wave.copy?:@[],@"playing":@(r.preview.isPlaying),@"id":r.identifier?:@"",@"recorded_at":r.startedAt?:@"",@"path":[r.phase isEqualToString:@"ready"]?r.file.path?:@"":@""});
 }}}
 
 void photosuite_comment_seek(void *pointer,double seconds){[(__bridge PSCommentRecorder *)pointer seek:seconds];}

@@ -1,12 +1,65 @@
 //! Read-only collection discovery; no decoding on the browsing path.
 use crate::domain::Media;
 use crate::ports::MediaRepository;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 pub struct FileSystemRepository {
     pub priority: std::sync::Arc<photosuite_application::work_priority::WorkPriority>,
     pub audio: std::sync::Arc<dyn photosuite_application::diary::AudioSource>,
 }
 impl MediaRepository for FileSystemRepository {
+    fn cached_media(&self, root: &Path) -> Result<Option<Vec<Media>>, String> {
+        let database_path = crate::metadata_fs::library_path(root, crate::library_db::FILE, false)?;
+        if !crate::metadata_fs::check_file(&database_path)? {
+            return Ok(None);
+        }
+        let database = crate::library_db::Database;
+        let paths = match database.collection_inventory(root)? {
+            Some(paths) => paths,
+            None => database.read(root, |connection| {
+                let mut statement = connection.prepare("SELECT path FROM media ORDER BY path")?;
+                let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })?,
+        };
+        let media = paths
+            .into_iter()
+            .map(|path| {
+                let file = crate::domain::tags::LibraryFile::new(path)
+                    .map_err(crate::library_db::invalid)?;
+                file.metadata_path().map_err(crate::library_db::invalid)?;
+                let relative = Path::new(file.as_str());
+                let group = relative
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .to_string_lossy()
+                    .into_owned();
+                Media::from_library_path(root.join(relative), group)
+                    .ok_or_else(|| crate::library_db::invalid("Ungültiges Medium im Cache"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        Ok(Some(media))
+    }
+
+    fn store_collection_inventory(
+        &self,
+        root: &Path,
+        paths: &[PathBuf],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        let relative = paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(root)
+                    .map_err(|_| "Medienpfad liegt außerhalb der Bibliothek".to_owned())?
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Medienpfad ist nicht darstellbar".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        crate::library_db::Database.replace_collection_inventory(root, &relative, cancel)
+    }
+
     fn partitions(&self, root: &Path) -> Result<Option<Vec<String>>, String> {
         if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
         {
@@ -60,6 +113,33 @@ impl MediaRepository for FileSystemRepository {
         )
     }
 
+    fn scan_partition_streaming(
+        &self,
+        root: &Path,
+        partition: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        emit: &mut dyn FnMut(Vec<Media>, usize, usize) -> bool,
+    ) -> bool {
+        if partition.eq_ignore_ascii_case("yaml")
+            || (!partition.is_empty()
+                && (Path::new(partition).components().count() != 1
+                    || !matches!(
+                        Path::new(partition).components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )))
+        {
+            return emit(Vec::new(), 1, 0);
+        }
+        self.scan_directory_streaming(
+            root,
+            &root.join(partition),
+            partition.is_empty(),
+            false,
+            cancel,
+            emit,
+        )
+    }
+
     fn scan(&self, root: &Path) -> (Vec<Media>, usize) {
         self.scan_cancellable(root, &std::sync::atomic::AtomicBool::new(false))
     }
@@ -72,22 +152,27 @@ impl MediaRepository for FileSystemRepository {
     }
 }
 impl FileSystemRepository {
-    fn scan_directory(
+    fn scan_directory_streaming(
         &self,
         root: &Path,
         directory: &Path,
         shallow: bool,
         inspect_containers: bool,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> (Vec<Media>, usize) {
-        let mut items = Vec::new();
-        let mut errors = 0;
+        emit: &mut dyn FnMut(Vec<Media>, usize, usize) -> bool,
+    ) -> bool {
+        const MEDIA_BATCH_SIZE: usize = 128;
+        const PROGRESS_INTERVAL: usize = 512;
+
         if !std::fs::symlink_metadata(directory)
             .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
         {
-            return (items, 1);
+            return emit(Vec::new(), 1, 0);
         }
         let depth = if shallow { 1 } else { usize::MAX };
+        let mut items = Vec::with_capacity(MEDIA_BATCH_SIZE);
+        let mut errors = 0;
+        let mut entries_seen = 0;
         for entry in walkdir::WalkDir::new(directory)
             .follow_links(false)
             .max_depth(depth)
@@ -101,51 +186,93 @@ impl FileSystemRepository {
             })
         {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+                return false;
             }
             if !self.priority.wait_background(cancel) {
-                break;
+                return false;
             }
+            entries_seen += 1;
             let entry = match entry {
-                Ok(e) => e,
+                Ok(entry) => entry,
                 Err(_) => {
                     errors += 1;
                     continue;
                 }
             };
-            if !entry.file_type().is_file() {
-                continue;
+            if entry.file_type().is_file() {
+                let path = entry.path();
+                let parent = path
+                    .parent()
+                    .unwrap_or(root)
+                    .strip_prefix(root)
+                    .unwrap_or(Path::new(""));
+                let group = if parent.as_os_str().is_empty() {
+                    "Ohne Unterordner".into()
+                } else {
+                    parent.to_string_lossy().into_owned()
+                };
+                let media = if inspect_containers {
+                    Media::from_path(path.into(), group)
+                } else {
+                    Media::from_library_path(path.into(), group)
+                };
+                if let Some(mut media) = media {
+                    if media.is_video()
+                        && inspect_containers
+                        && self.audio.probe(path).is_ok_and(|probe| probe.audio_only)
+                    {
+                        media =
+                            Media::from_audio_asset(path.into(), media.group().to_owned()).unwrap();
+                    }
+                    if crate::domain::diary::audio_year(media.group()).is_some()
+                        && !media.is_audio()
+                    {
+                        errors += 1;
+                    } else {
+                        items.push(media);
+                    }
+                }
             }
-            let path = entry.path();
-            let parent = path
-                .parent()
-                .unwrap_or(root)
-                .strip_prefix(root)
-                .unwrap_or(Path::new(""));
-            let group = if parent.as_os_str().is_empty() {
-                "Ohne Unterordner".into()
-            } else {
-                parent.to_string_lossy().into_owned()
-            };
-            let media = if inspect_containers {
-                Media::from_path(path.into(), group)
-            } else {
-                Media::from_library_path(path.into(), group)
-            };
-            if let Some(mut media) = media {
-                if media.is_video()
-                    && inspect_containers
-                    && self.audio.probe(path).is_ok_and(|p| p.audio_only)
-                {
-                    media = Media::from_audio_asset(path.into(), media.group().to_owned()).unwrap();
+
+            if items.len() >= MEDIA_BATCH_SIZE {
+                items.sort_by(|a, b| a.path().cmp(b.path()));
+                let batch = std::mem::take(&mut items);
+                let batch_errors = std::mem::take(&mut errors);
+                if !emit(batch, batch_errors, entries_seen) {
+                    return false;
                 }
-                if crate::domain::diary::audio_year(media.group()).is_some() && !media.is_audio() {
-                    errors += 1;
-                    continue;
-                }
-                items.push(media);
+            } else if entries_seen.is_multiple_of(PROGRESS_INTERVAL)
+                && !emit(Vec::new(), std::mem::take(&mut errors), entries_seen)
+            {
+                return false;
             }
         }
+        items.sort_by(|a, b| a.path().cmp(b.path()));
+        emit(items, errors, entries_seen)
+    }
+
+    fn scan_directory(
+        &self,
+        root: &Path,
+        directory: &Path,
+        shallow: bool,
+        inspect_containers: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> (Vec<Media>, usize) {
+        let mut items = Vec::new();
+        let mut errors = 0;
+        let _ = self.scan_directory_streaming(
+            root,
+            directory,
+            shallow,
+            inspect_containers,
+            cancel,
+            &mut |mut batch, batch_errors, _| {
+                items.append(&mut batch);
+                errors += batch_errors;
+                true
+            },
+        );
         items.sort_by(|a, b| a.path().cmp(b.path()));
         (items, errors)
     }
@@ -153,6 +280,79 @@ impl FileSystemRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_media_prefers_complete_inventory_and_falls_back_to_legacy_media_rows() {
+        use crate::ports::MediaRepository;
+        let root = tempfile::tempdir().unwrap();
+        crate::library_db::Database
+            .transaction(root.path(), |transaction| {
+                transaction.execute(
+                    "INSERT INTO media VALUES('2024/01/old.jpg','photo','yaml/2024/01/old.jpg.yaml',NULL,NULL)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let repository = FileSystemRepository {
+            priority: Default::default(),
+            audio: std::sync::Arc::new(crate::audio::NativeAudioSource {
+                tool: crate::exiftool::ExifTool::development(),
+            }),
+        };
+        let legacy = repository.cached_media(root.path()).unwrap().unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].path(), root.path().join("2024/01/old.jpg"));
+
+        crate::library_db::Database
+            .replace_collection_inventory(
+                root.path(),
+                &["2025/02/current.jpg".into()],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        let snapshot = repository.cached_media(root.path()).unwrap().unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].path(), root.path().join("2025/02/current.jpg"));
+    }
+
+    #[test]
+    fn partition_stream_emits_bounded_batches_and_inspection_progress() {
+        use crate::ports::MediaRepository;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("2026")).unwrap();
+        for index in 0..300 {
+            std::fs::write(
+                directory.path().join(format!("2026/{index:04}.jpg")),
+                b"fixture",
+            )
+            .unwrap();
+        }
+        let repository = FileSystemRepository {
+            priority: Default::default(),
+            audio: std::sync::Arc::new(crate::audio::NativeAudioSource {
+                tool: crate::exiftool::ExifTool::development(),
+            }),
+        };
+        let mut batch_sizes = Vec::new();
+        let mut inspected = Vec::new();
+        let complete = repository.scan_partition_streaming(
+            directory.path(),
+            "2026",
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |items, errors, count| {
+                assert_eq!(errors, 0);
+                batch_sizes.push(items.len());
+                inspected.push(count);
+                true
+            },
+        );
+        assert!(complete);
+        assert_eq!(batch_sizes.iter().sum::<usize>(), 300);
+        assert!(batch_sizes.iter().all(|size| *size <= 128));
+        assert!(batch_sizes.len() >= 3);
+        assert!(inspected.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
     #[test]
     fn shallow_year_index_and_partition_scans_preserve_all_source_bytes() {
         use crate::ports::MediaRepository;

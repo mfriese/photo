@@ -8,8 +8,8 @@ Die folgenden Abläufe beschreiben den fachlichen Weg durch die Anwendung. Sie n
 2. Application prüft, ob eine Aufnahme ungespeichert ist. Falls ja, wird der Wechsel abgelehnt, damit der Nutzer erst speichert oder verwirft.
 3. Beim Wechsel werden bibliotheksgebundene Verarbeitungssitzungen abgebrochen/zurückgesetzt und Wiedergabe beendet.
 4. Tag- und Kommentarstände werden aus ihren Cache-/Quellen geladen; Audio-, Datums-, Einstellungs- und Ortsdienste werden auf den neuen Root ausgerichtet.
-5. Der Sammlungsworker scannt Partitionen schrittweise. Die UI erhält Medienbatches und kann einen sichtbaren Jahresbereich priorisieren.
-6. Verarbeitungsdienste gleichen abgeleitete Indizes anschließend mit dem geöffneten Bestand ab.
+5. Ein zuletzt vollständig bestätigter Inventarsnapshot aus SQLite erscheint sofort vorläufig. Der Sammlungsworker gleicht ihn im Hintergrund mit dem Dateisystem ab und streamt höchstens 128 Medien pro Batch in die Galerie. Die Queue zeigt aktuellen Bereich, geprüfte Einträge und geladene Medien; ein sichtbarer Jahresbereich kann den Scan priorisieren.
+6. Nur nach vollständigem Scan ohne Lesefehler ersetzt der Worker den SQLite-Inventarsnapshot; veraltete vorläufige Einträge werden dann aus der Galerie entfernt. Verarbeitungsdienste gleichen abgeleitete Indizes anschließend mit dem bestätigten Bestand ab.
 
 Kernstellen: `crates/application/src/library_opening.rs`, `collection.rs`, `src/presentation.rs`.
 
@@ -37,10 +37,13 @@ Kernstellen: `crates/application/src/import.rs`, `import_session.rs`, `src/impor
 
 1. Nutzer öffnet die Kommentaraufnahme für ein Foto; Application bindet die Sitzung an Bibliotheksroot und Fotoidentität.
 2. Ein nativer Aufnahmeadapter liefert Geräte, Pegel, Aufnahmezustand und temporäre Audiodatei.
-3. Bei Speichern werden Kommentar-ID, Foto, Aufnahmezeit und Zielpfade validiert.
-4. Die Audiodatei wird exklusiv und verifiziert im Kommentare-Ordner veröffentlicht. Vorhandene Zieldateien werden nicht überschrieben.
-5. Der maßgebliche Fotodatensatz wird revisionsgeschützt aktualisiert; Kommentarindex und Audioprojektion werden neu geladen oder abgeglichen.
-6. Die Galerie und Audiowiedergabe übernehmen die neue Beziehung. Ohne Speichern wird die Aufnahme ausdrücklich verworfen.
+3. **Speichern übernimmt den Ablauf:** Es fordert Stop an und wartet höchstens 30 Sekunden auf den Recorderstatus. Bleibt dieser aus, endet das Warten mit Fehler; der temporäre Stand bleibt für erneuten Versuch oder Verwerfen erhalten.
+4. Muss ein nachträglich aufgenommener Audioteil mit dem bisherigen Take zusammengeführt werden, zeigt der Recorder eine eigene Konvertierungsphase und den Exportfortschritt. Ohne Fortschritt über 120 Sekunden wird das Warten mit einem Hinweis gelöst; der laufende Export wird nicht stillschweigend gelöscht.
+5. Bei `Ready` werden Kommentar-ID, Foto, Aufnahmezeit und Zielpfade validiert. Die Audiodatei wird exklusiv und verifiziert im Kommentare-Ordner veröffentlicht. Der Dialog zeigt Prüfung, Kopie, Verifikation und Veröffentlichung; vorhandene Zieldateien werden nicht überschrieben.
+6. Der maßgebliche Fotodatensatz wird revisionsgeschützt aktualisiert; Kommentarindex und Audioprojektion werden neu geladen oder abgeglichen.
+7. Die Galerie und Audiowiedergabe übernehmen die neue Beziehung. Ohne Speichern wird die Aufnahme ausdrücklich verworfen.
+
+Wenn der Auslöser ein Viewer-Bildwechsel war, wird das Zielbild vorgemerkt. Nach erfolgreichem Speichern oder bewusstem Verwerfen wird die Navigation fortgesetzt; bei Speicherfehler oder Timeout bleibt das bisherige Foto aktiv.
 
 Kernstellen: `crates/application/src/comments.rs`, `comments/publication.rs`, `crates/domain/src/comments.rs`, `src/comments_fs.rs`, `src/comment_recorder.rs`.
 

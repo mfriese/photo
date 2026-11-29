@@ -13,8 +13,13 @@ struct Request {
     root: PathBuf,
 }
 enum Event {
+    Cached(Vec<Media>),
+    CacheWarning(String),
     Index(Vec<String>),
-    Batch(Vec<Media>, usize),
+    Started(String),
+    Progress { inspected: usize },
+    Batch(Vec<Media>, usize, usize),
+    PartitionComplete(String),
     Failed(String),
     Complete,
 }
@@ -35,6 +40,17 @@ pub struct Collection {
     pub root: PathBuf,
     pub items: Vec<Media>,
     pub unreadable: usize,
+    pub removed: Vec<PathBuf>,
+}
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct CollectionProgress {
+    pub partitions_total: usize,
+    pub partitions_completed: usize,
+    pub current_partition: Option<String>,
+    pub entries_inspected: usize,
+    pub media_loaded: usize,
+    pub cached_snapshot: bool,
+    pub cache_warning: Option<String>,
 }
 #[derive(Default)]
 pub struct CollectionSession {
@@ -43,8 +59,13 @@ pub struct CollectionSession {
     years: Vec<String>,
     groups: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     unreadable: usize,
+    progress: CollectionProgress,
+    cached_paths: std::collections::BTreeSet<PathBuf>,
 }
 impl CollectionSession {
+    pub fn progress(&self) -> &CollectionProgress {
+        &self.progress
+    }
     pub fn groups(
         &self,
     ) -> &std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
@@ -82,6 +103,8 @@ impl CollectionSession {
         self.years.clear();
         self.groups.clear();
         self.unreadable = 0;
+        self.progress = CollectionProgress::default();
+        self.cached_paths.clear();
         self.request = Some(Request { repository, root });
         self.launch();
     }
@@ -108,6 +131,19 @@ impl CollectionSession {
         });
         std::thread::spawn(move || {
             let root = request.root;
+            match request.repository.cached_media(&root) {
+                Ok(Some(items)) if !items.is_empty() => {
+                    if sender.send(Event::Cached(items)).is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if sender.send(Event::CacheWarning(error)).is_err() {
+                        return;
+                    }
+                }
+            }
             let indexed = match request.repository.partitions(&root) {
                 Ok(value) => value,
                 Err(error) => {
@@ -117,10 +153,25 @@ impl CollectionSession {
             };
             let Some(mut remaining) = indexed else {
                 let (items, errors) = request.repository.scan_cancellable(&root, &scan_stop);
-                let _ = sender.send(Event::Batch(items, errors));
+                if errors == 0 && !stop.load(Ordering::Relaxed) {
+                    let paths = items
+                        .iter()
+                        .map(|item| item.path().to_owned())
+                        .collect::<Vec<_>>();
+                    if let Err(error) = request
+                        .repository
+                        .store_collection_inventory(&root, &paths, &stop)
+                    {
+                        let _ = sender.send(Event::CacheWarning(error));
+                    }
+                }
+                let inspected = items.len();
+                let _ = sender.send(Event::Batch(items, errors, inspected));
                 let _ = sender.send(Event::Complete);
                 return;
             };
+            let mut inventory_paths = std::collections::BTreeSet::new();
+            let mut scan_errors = 0;
             remaining.sort();
             remaining.dedup();
             remaining.reverse();
@@ -144,22 +195,50 @@ impl CollectionSession {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let (items, errors) = request
-                    .repository
-                    .scan_partition(&root, &partition, &scan_stop);
+                if sender.send(Event::Started(partition.clone())).is_err() {
+                    return;
+                }
+                let partition_complete = request.repository.scan_partition_streaming(
+                    &root,
+                    &partition,
+                    &scan_stop,
+                    &mut |items, errors, inspected| {
+                        if stop.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        scan_errors += errors;
+                        inventory_paths.extend(items.iter().map(|item| item.path().to_owned()));
+                        let event = if items.is_empty() && errors == 0 {
+                            Event::Progress { inspected }
+                        } else {
+                            Event::Batch(items, errors, inspected)
+                        };
+                        sender.send(event).is_ok()
+                    },
+                );
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 {
                     let mut priority = next.lock().unwrap();
                     priority.current = None;
-                    if scan_stop.load(Ordering::Relaxed) {
+                    if scan_stop.load(Ordering::Relaxed) || !partition_complete {
                         remaining.push(partition);
                         continue;
                     }
-                    priority.completed.insert(partition);
+                    priority.completed.insert(partition.clone());
                 }
-                if sender.send(Event::Batch(items, errors)).is_err() {
+                if sender.send(Event::PartitionComplete(partition)).is_err() {
+                    return;
+                }
+            }
+            if !stop.load(Ordering::Relaxed) && scan_errors == 0 {
+                let paths = inventory_paths.into_iter().collect::<Vec<_>>();
+                if let Err(error) = request
+                    .repository
+                    .store_collection_inventory(&root, &paths, &stop)
+                    && sender.send(Event::CacheWarning(error)).is_err()
+                {
                     return;
                 }
             }
@@ -188,14 +267,56 @@ impl CollectionSession {
         }
         let root = active.root.clone();
         match event {
+            Ok(Event::Cached(items)) => {
+                self.progress.cached_snapshot = true;
+                self.progress.media_loaded = items.len();
+                for item in &items {
+                    self.cached_paths.insert(item.path().to_owned());
+                    let group = item.group();
+                    let year = group
+                        .split(std::path::MAIN_SEPARATOR)
+                        .next()
+                        .unwrap_or(group);
+                    self.groups
+                        .entry(year.into())
+                        .or_default()
+                        .insert(group.into());
+                }
+                Some(Ok(Collection {
+                    root,
+                    items,
+                    unreadable: self.unreadable,
+                    removed: Vec::new(),
+                }))
+            }
+            Ok(Event::CacheWarning(error)) => {
+                self.progress.cache_warning = Some(error);
+                None
+            }
             Ok(Event::Index(years)) => {
+                self.progress.partitions_total = years.len();
                 for year in &years {
                     self.groups.entry(year.clone()).or_default();
                 }
                 self.years = years;
                 None
             }
-            Ok(Event::Batch(items, errors)) => {
+            Ok(Event::Started(partition)) => {
+                self.progress.current_partition = (!partition.is_empty()).then_some(partition);
+                self.progress.entries_inspected = 0;
+                None
+            }
+            Ok(Event::Progress { inspected }) => {
+                self.progress.entries_inspected = inspected;
+                None
+            }
+            Ok(Event::Batch(items, errors, inspected)) => {
+                for item in &items {
+                    if !self.cached_paths.remove(item.path()) {
+                        self.progress.media_loaded += 1;
+                    }
+                }
+                self.progress.entries_inspected = inspected;
                 for item in &items {
                     let group = item.group();
                     let year = group
@@ -212,14 +333,31 @@ impl CollectionSession {
                     root,
                     items,
                     unreadable: self.unreadable,
+                    removed: Vec::new(),
                 }))
+            }
+            Ok(Event::PartitionComplete(partition)) => {
+                if !partition.is_empty() {
+                    self.progress.partitions_completed += 1;
+                }
+                self.progress.current_partition = None;
+                self.progress.entries_inspected = 0;
+                None
             }
             Ok(Event::Complete) => {
                 self.active.take();
+                let removed = if self.unreadable == 0 {
+                    std::mem::take(&mut self.cached_paths).into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                self.progress.media_loaded =
+                    self.progress.media_loaded.saturating_sub(removed.len());
                 Some(Ok(Collection {
                     root,
                     items: Vec::new(),
                     unreadable: self.unreadable,
+                    removed,
                 }))
             }
             Ok(Event::Failed(error)) => {
@@ -254,6 +392,164 @@ mod tests {
         sync::{Mutex, atomic::AtomicUsize},
         time::{Duration, Instant},
     };
+    #[test]
+    fn first_media_batch_is_available_before_a_partition_finishes() {
+        struct Streaming {
+            emitted_first: AtomicBool,
+            release: AtomicBool,
+        }
+        impl MediaRepository for Streaming {
+            fn scan(&self, _: &Path) -> (Vec<Media>, usize) {
+                panic!("partition streaming should be used")
+            }
+            fn partitions(&self, _: &Path) -> Result<Option<Vec<String>>, String> {
+                Ok(Some(vec!["2026".into()]))
+            }
+            fn scan_partition_streaming(
+                &self,
+                root: &Path,
+                year: &str,
+                cancel: &AtomicBool,
+                emit: &mut dyn FnMut(Vec<Media>, usize, usize) -> bool,
+            ) -> bool {
+                if year.is_empty() {
+                    return emit(Vec::new(), 0, 0);
+                }
+                let first =
+                    Media::from_path(root.join(year).join("first.jpg"), "2026/01".into()).unwrap();
+                if !emit(vec![first], 0, 1) {
+                    return false;
+                }
+                self.emitted_first.store(true, Ordering::SeqCst);
+                while !self.release.load(Ordering::SeqCst) && !cancel.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let second =
+                    Media::from_path(root.join(year).join("second.jpg"), "2026/01".into()).unwrap();
+                emit(vec![second], 0, 2)
+            }
+        }
+
+        let repository = Arc::new(Streaming {
+            emitted_first: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+        let mut session = CollectionSession::default();
+        session.request(repository.clone(), "library".into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let first_batch = loop {
+            if let Some(result) = session.poll()
+                && !result.as_ref().unwrap().items.is_empty()
+            {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+
+        assert_eq!(first_batch.items.len(), 1);
+        assert!(session.is_loading());
+        assert_eq!(session.progress().media_loaded, 1);
+        assert!(repository.emitted_first.load(Ordering::SeqCst));
+
+        repository.release.store(true, Ordering::SeqCst);
+        let mut loaded = first_batch.items.len();
+        while session.is_loading() {
+            if let Some(result) = session.poll() {
+                loaded += result.unwrap().items.len();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(loaded, 2);
+        assert_eq!(session.progress().partitions_completed, 1);
+    }
+
+    #[test]
+    fn cached_inventory_renders_first_and_scan_reconciles_stale_entries() {
+        struct Cached {
+            release_scan: AtomicBool,
+        }
+        impl MediaRepository for Cached {
+            fn scan(&self, _: &Path) -> (Vec<Media>, usize) {
+                panic!("partition streaming should be used")
+            }
+            fn cached_media(&self, root: &Path) -> Result<Option<Vec<Media>>, String> {
+                Ok(Some(vec![
+                    Media::from_path(root.join("2025/stale.jpg"), "2025/01".into()).unwrap(),
+                    Media::from_path(root.join("2026/known.jpg"), "2026/01".into()).unwrap(),
+                ]))
+            }
+            fn partitions(&self, _: &Path) -> Result<Option<Vec<String>>, String> {
+                Ok(Some(vec!["2025".into(), "2026".into()]))
+            }
+            fn scan_partition_streaming(
+                &self,
+                root: &Path,
+                year: &str,
+                cancel: &AtomicBool,
+                emit: &mut dyn FnMut(Vec<Media>, usize, usize) -> bool,
+            ) -> bool {
+                if year.is_empty() {
+                    return emit(Vec::new(), 0, 0);
+                }
+                while !self.release_scan.load(Ordering::SeqCst) && !cancel.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let items = if year == "2026" {
+                    vec![
+                        Media::from_path(root.join("2026/known.jpg"), "2026/01".into()).unwrap(),
+                        Media::from_path(root.join("2026/new.jpg"), "2026/01".into()).unwrap(),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                emit(items, 0, 2)
+            }
+        }
+
+        let repository = Arc::new(Cached {
+            release_scan: AtomicBool::new(false),
+        });
+        let mut session = CollectionSession::default();
+        session.request(repository.clone(), "library".into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cached = loop {
+            if let Some(result) = session.poll()
+                && !result.as_ref().unwrap().items.is_empty()
+            {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert!(session.is_loading());
+        assert!(session.progress().cached_snapshot);
+        assert_eq!(cached.items.len(), 2);
+
+        repository.release_scan.store(true, Ordering::SeqCst);
+        let mut confirmed = 0;
+        let mut removed = Vec::new();
+        while session.is_loading() {
+            if let Some(result) = session.poll() {
+                let collection = result.unwrap();
+                confirmed += collection.items.len();
+                removed.extend(collection.removed);
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(confirmed, 2);
+        assert_eq!(removed, [PathBuf::from("library/2025/stale.jpg")]);
+        assert_eq!(session.progress().media_loaded, 2);
+    }
+
     #[test]
     fn shallow_index_precedes_contents_and_selected_year_interrupts_background_scan() {
         struct Indexed {

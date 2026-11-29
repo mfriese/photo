@@ -4,6 +4,8 @@
 
 Hintergrundverarbeitung bereitet abgeleitete Informationen für Bedienung und Suche vor. Sie umfasst Audioinventar und -dauern, Medienzuordnungen, Jahreslisten, Ortsauflösung aus GPS-Daten und Transkription. Diese Arbeit greift auf gemeinsame Ressourcen wie SQLite, Audioadapter und Whisper-Modelle zu und wird deshalb durch Application-Sitzungen koordiniert.
 
+Das initiale Medieninventar ist ein eigener Collection-Worker und blockiert den App-Start nicht. Ein bestätigter SQLite-Snapshot steht sofort als vorläufige Galerie bereit; der Worker scannt Partitionen inkrementell, liefert Medien in höchstens 128er-Batches und meldet Prüf-/Ladefortschritt an die Verarbeitungsübersicht. Nur ein vollständiger Scan ohne Lesefehler ersetzt den Snapshot. Die vorhandenen acht Wartungsschritte bleiben davon getrennt; ihre Folgeschritte warten auf das vollständige Inventar.
+
 ## Wartungsablauf
 
 Die zentrale `processing::advance_with_audio`-Koordination gibt Arbeit schrittweise frei. Sie berücksichtigt unter anderem: Bibliothek geöffnet, Inventar vollständig, Indexpflege, Kommentarzuordnungen geladen, Metadatenänderungen abgeschlossen, Audioaktivität, Wartungsmodus, GPS-Fortschritt und Modellverfügbarkeit. Derzeit läuft die Wartung im Wesentlichen seriell: Audioaufbau, Orts-/GPS-Arbeit und danach Planung beziehungsweise Transkription. Die UI zeigt die Schritte als Status und übergibt Steueraktionen an die Sitzungen.

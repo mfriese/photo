@@ -160,6 +160,32 @@ impl CommentMediaStore for CommentFiles {
         self.copier
             .copy_verified(source, target, &AtomicBool::new(false), &|_| {})
     }
+
+    fn copy_verified_with_progress(
+        &self,
+        source: &Path,
+        target: &Path,
+        progress: &dyn Fn(SaveProgress),
+    ) -> Result<(), String> {
+        self.copier.copy_verified(
+            source,
+            target,
+            &AtomicBool::new(false),
+            &|event| match event {
+                photosuite_application::import::CopyProgress::Bytes(done, total) => {
+                    progress(SaveProgress::Copying { done, total });
+                }
+                photosuite_application::import::CopyProgress::Verify => {
+                    progress(SaveProgress::VerifyingCopy);
+                }
+                photosuite_application::import::CopyProgress::Publish => {
+                    progress(SaveProgress::Publishing);
+                }
+            },
+        )?;
+        progress(SaveProgress::Published);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,19 @@
 use crate::domain::Media;
 /// Read-only repository port owned by the application core.
 pub trait MediaRepository: Send + Sync + 'static {
+    /// Optional last-known inventory for an immediate, provisional first render.
+    fn cached_media(&self, _root: &std::path::Path) -> Result<Option<Vec<Media>>, String> {
+        Ok(None)
+    }
+    /// Publish a completed, fully readable collection snapshot as a disposable cache.
+    fn store_collection_inventory(
+        &self,
+        _root: &std::path::Path,
+        _paths: &[std::path::PathBuf],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Shallow read-only directory index. None preserves compatibility with flat repositories.
     fn partitions(&self, _root: &std::path::Path) -> Result<Option<Vec<String>>, String> {
         Ok(None)
@@ -14,6 +27,23 @@ pub trait MediaRepository: Send + Sync + 'static {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> (Vec<Media>, usize) {
         self.scan_cancellable(root, cancel)
+    }
+    /// Stream a partition in bounded batches. The callback also receives entry counts when a
+    /// traversed section contains no supported media, so callers can report forward progress.
+    /// Returns false when the adapter or caller stopped before the partition was complete.
+    fn scan_partition_streaming(
+        &self,
+        root: &std::path::Path,
+        partition: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        emit: &mut dyn FnMut(Vec<Media>, usize, usize) -> bool,
+    ) -> bool {
+        let (items, errors) = self.scan_partition(root, partition, cancel);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let inspected = items.len();
+        emit(items, errors, inspected)
     }
     fn scan(&self, root: &std::path::Path) -> (Vec<Media>, usize);
     /// Override for cooperative cancellation. The session still bounds non-cooperative adapters.

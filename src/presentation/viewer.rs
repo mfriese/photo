@@ -219,8 +219,17 @@ impl super::Suite {
             if let Err(error) = result {
                 self.status = error;
             }
-        } else if self.leave_inline_recording() {
-            self.selected = Some(destination);
+        } else {
+            if self.comment_view.inline && self.comments.has_unsaved() {
+                self.comment_view.pending_navigation = self
+                    .items
+                    .get(destination)
+                    .filter(|media| media.is_photo())
+                    .map(|media| media.path().to_owned());
+            }
+            if self.leave_inline_recording() {
+                self.selected = Some(destination);
+            }
         }
     }
 }

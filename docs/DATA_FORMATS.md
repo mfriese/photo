@@ -12,6 +12,7 @@ Stand der ersten eingefrorenen Basis: 22. November 2026. Diese Zusage beginnt be
 | Lokaler Bibliotheks-Locator | 1 | letzte Bibliothek, optionale Historie | `tests/fixtures/formats/locator/v1/` |
 | Globale Transkriptionseinstellungen | 1 | Modell und Sprache | `tests/fixtures/formats/transcription/v1/` |
 | Globale Geodateneinstellungen | 1 | Aktivierung und optionale SHA-256 | `tests/fixtures/formats/geodata/v1/` |
+| Bibliotheksindex SQLite | 3 | Rekonstruierbare Projektionen plus zuletzt vollständig bestätigtes Medieninventar | `src/library_db.rs` |
 
 Originalmedien werden durch Formatupgrades niemals verändert. SQLite und heruntergeladene Modelle/Geo-Daten sind rekonstruierbar und keine zusätzliche maßgebliche Quelle. Ein Schemawechsel muss den Index aus den erhaltenen Quellen neu aufbauen können; ein inkompatibler Index darf nicht mit erfolgreichem leeren Bestand verwechselt werden.
 
@@ -42,3 +43,5 @@ Eine reine Änderung am SQLite-Schema ohne Quellformat-/Bedeutungsänderung darf
 Bei jeder SQLite-Änderung betroffene Tabellen und ihre Indizes, Fremdschlüssel und abhängigen Projektionen explizit bestimmen. Kleine rein technische Änderungen (z. B. zusätzlicher Index oder eine aus vorhandenen Werten eindeutig befüllbare Spalte) dürfen gezielt per versioniertem SQL-Schritt migriert werden. Nur abgeleitete Tabellen mit geänderter Berechnungslogik dürfen gezielt neu aufgebaut werden, sofern ihre Abhängigkeiten ebenfalls konsistent aktualisiert werden. Eine fachliche Quellformatmigration löst weiterhin den vollständigen Bibliotheksindex-Neuaufbau aus.
 
 Eine gemeinsame Datenbank-Schemaversion ordnet die technischen Schritte; nicht vorsorglich voneinander unabhängige Versionszähler je Tabelle einführen. Tabellenbezogene Schritte in einer definierten Reihenfolge und transaktional veröffentlichen. Fixtures der alten Schemastände, Schema-/Inhaltstests sowie Fehler-/Rollbacktests vor Freigabe ergänzen. Unbeteiligte Tabellen dürfen ihre Daten behalten; bestätigte, nicht rekonstruierbare Benutzerdaten dürfen niemals in solche Migrationen verlagert werden. Nach Abbruch entweder alter konsistenter Stand oder vollständig neuer Stand, kein Mischzustand.
+
+SQLite-Schema 2 → 3 ergänzt `collection_inventory` und `collection_inventory_state` atomar. Der Upgradepfad erhält alle vorhandenen Tabellen und Daten; er behauptet keinen vollständigen alten Bestand. Bis zum ersten vollständigen, fehlerfreien Scan dient `media` nur als vorläufiger Startcache. Der vollständige Snapshot wird danach in einer Transaktion ersetzt. Abgebrochene oder fehlerhafte Scans veröffentlichen keinen neuen Snapshot.

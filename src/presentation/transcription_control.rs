@@ -50,7 +50,8 @@ impl Suite {
         let model_busy = self.transcription.busy() && self.transcription_queue.waiting_for_model();
         let references_busy = self.comments.is_loading();
         let references_wait = self.root.is_some() && !self.comments.is_loaded();
-        let state = if self.processing_repeats.pending()
+        let state = if self.collection.is_loading()
+            || self.processing_repeats.pending()
             || model_busy
             || references_busy
             || self.geo_sweep.busy()
@@ -113,6 +114,8 @@ impl Suite {
         let (_done, total, failed) = self.transcription_queue.counts();
         let status = if self.root.is_none() {
             "Zum Starten eine Bibliothek öffnen"
+        } else if self.collection.is_loading() {
+            "Bibliotheksbestand wird im Hintergrund eingelesen"
         } else if self.transcription_queue.mode() == Mode::Paused {
             "Verarbeitung pausiert"
         } else if self.transcription_queue.mode() == Mode::Stopped {
@@ -180,6 +183,7 @@ impl Suite {
         ui.add_space(4.);
         let busy = self.audio_library.busy()
             || self.geo_sweep.busy()
+            || self.collection.is_loading()
             || self.transcription_queue.busy()
             || model_busy
             || references_busy;
@@ -277,6 +281,44 @@ impl Suite {
         });
         ui.add_space(4.);
         ui.data_mut(|d| d.insert_temp(section_id, section));
+        if self.collection.is_loading() {
+            let progress = self.collection.progress();
+            crate::theme::compact_group(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.strong(if progress.cached_snapshot {
+                        "Vorläufiger Datenbankstand wird abgeglichen"
+                    } else {
+                        "Bibliotheksbestand"
+                    });
+                    if let Some(year) = &progress.current_partition {
+                        ui.label(format!("Jahr {year}")).on_hover_text(format!(
+                            "{} Einträge geprüft · {} Medien geladen",
+                            progress.entries_inspected, progress.media_loaded
+                        ));
+                    } else if progress.partitions_total == 0 {
+                        ui.label("Jahresordner werden ermittelt …");
+                    } else {
+                        ui.label("Bibliotheksordner wird eingelesen …");
+                    }
+                });
+                if progress.partitions_total > 0 {
+                    let fraction =
+                        progress.partitions_completed as f32 / progress.partitions_total as f32;
+                    ui.add(egui::ProgressBar::new(fraction.clamp(0., 1.)).text(format!(
+                        "{} / {} Jahre · {} Medien",
+                        progress.partitions_completed,
+                        progress.partitions_total,
+                        progress.media_loaded
+                    )));
+                }
+                if let Some(warning) = &progress.cache_warning {
+                    ui.colored_label(crate::theme::DANGER, "Datenbankcache nicht nutzbar");
+                    ui.add(egui::Label::new(warning).wrap());
+                }
+            });
+            ui.add_space(6.);
+        }
         match section {
             1 => {
                 crate::theme::compact_group(ui, |ui| {

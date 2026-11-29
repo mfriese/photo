@@ -556,6 +556,27 @@ impl eframe::App for Suite {
                 Ok(collection) => {
                     self.transcription_complete =
                         !self.collection.is_loading() && collection.unreadable == 0;
+                    if !collection.removed.is_empty() {
+                        let selected_path = self
+                            .selected
+                            .and_then(|index| self.items.get(index))
+                            .map(|media| media.path().to_owned());
+                        for path in &collection.removed {
+                            self.known_media.remove(path);
+                        }
+                        self.items.retain(|media| {
+                            !collection
+                                .removed
+                                .iter()
+                                .any(|path| path.as_path() == media.path())
+                        });
+                        self.selected = selected_path.and_then(|path| {
+                            self.items.iter().position(|media| media.path() == path)
+                        });
+                        if self.selected.is_none() {
+                            self.storyboard.clear();
+                        }
+                    }
                     if self.audio_library.complete() {
                         self.organization.observe_media(
                             &collection.root,
@@ -584,7 +605,22 @@ impl eframe::App for Suite {
         }
         self.poll_transcription_queue(ctx);
         if self.collection.is_loading() {
-            self.status = "Weitere Jahre werden gelesen …".into();
+            let progress = self.collection.progress();
+            self.status = if let Some(year) = &progress.current_partition {
+                format!(
+                    "Bibliotheksbestand · Jahr {year} · {} von {} Jahren · {} Einträge geprüft",
+                    progress.partitions_completed,
+                    progress.partitions_total,
+                    progress.entries_inspected
+                )
+            } else if progress.partitions_total > 0 {
+                format!(
+                    "Bibliotheksbestand · {} von {} Jahren · {} Medien geladen",
+                    progress.partitions_completed, progress.partitions_total, progress.media_loaded
+                )
+            } else {
+                "Bibliotheksbestand wird vorbereitet …".into()
+            };
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.native_menu.is_none()
