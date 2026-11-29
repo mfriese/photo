@@ -1,0 +1,38 @@
+# Hintergrundverarbeitung und Orte
+
+## Zweck
+
+Hintergrundverarbeitung bereitet abgeleitete Informationen für Bedienung und Suche vor. Sie umfasst Audioinventar und -dauern, Medienzuordnungen, Jahreslisten, Ortsauflösung aus GPS-Daten und Transkription. Diese Arbeit greift auf gemeinsame Ressourcen wie SQLite, Audioadapter und Whisper-Modelle zu und wird deshalb durch Application-Sitzungen koordiniert.
+
+## Wartungsablauf
+
+Die zentrale `processing::advance_with_audio`-Koordination gibt Arbeit schrittweise frei. Sie berücksichtigt unter anderem: Bibliothek geöffnet, Inventar vollständig, Indexpflege, Kommentarzuordnungen geladen, Metadatenänderungen abgeschlossen, Audioaktivität, Wartungsmodus, GPS-Fortschritt und Modellverfügbarkeit. Derzeit läuft die Wartung im Wesentlichen seriell: Audioaufbau, Orts-/GPS-Arbeit und danach Planung beziehungsweise Transkription. Die UI zeigt die Schritte als Status und übergibt Steueraktionen an die Sitzungen.
+
+Ein bibliotheksbezogener Root und eine Sitzungs-/Generationszuordnung schützen davor, dass veraltete Workerresultate in eine neu geöffnete Bibliothek gelangen. Abbruch ist kooperativ; ein Worker muss beendet sein, bevor ein konkurrierender Wartungsschritt gemeinsame Ressourcen beansprucht.
+
+Quellbereiche: `crates/application/src/processing.rs`, `audio_library.rs`, `geo_sweep.rs`, `transcription/queue.rs`, `work_priority.rs`; UI: `src/presentation/processing_ui.rs`, `src/transcription_ui.rs`.
+
+## Orte
+
+Orte haben zwei Datenebenen:
+
+1. Foto-Koordinaten stammen aus dem Original beziehungsweise einem EXIF-Adapter.
+2. Ein lokaler Ortskatalog wird aus vorbereiteten GeoNames-Daten erzeugt und dient dazu, nahe Orte zu finden.
+
+Application löst Koordinaten gegen einen Ortsindex auf und hält Resultate als rekonstruierbare Projektion. Ortsfilter und Ortsbaum unterstützen die Bibliotheksnavigation. Ein Fehler einer Datenquelle ist als Warnung oder Fehler sichtbar; er darf nicht als erfolgreicher leerer Ortsbestand ausgegeben werden.
+
+Quellbereiche: `crates/application/src/geodata.rs`, `media_geo.rs`, `geo_sweep.rs`, `photo_location.rs`, `place_filter/`; Adapter/UI: `src/geodata_db.rs`, `src/geodata_fs.rs`, `src/photo_coordinates_fs.rs`, `src/media_geo_fs.rs`, `src/geo_labels.rs`, `src/geodata_ui.rs`, `src/presentation/place_tree.rs`.
+
+## Transkription
+
+Modellwahl und Modellvorbereitung sind globale Ressourcen. Der Queueablauf inventarisiert Kandidaten, bestimmt bei Fotokommentaren das zugehörige Foto als maßgeblichen Metadatensatz, plant Aufträge und startet lokale Inferenz, sobald Datenbestand und Prioritätsregeln es zulassen. Quelle, Version, Status und Ergebnis werden validiert; Transkripte werden im Einzelmedien-YAML gehalten und durch SQLite für Suche und Arbeitsfortschritt projiziert.
+
+Modelltransport, Dateisystem und native Whisper-Engine sind Adapter. Ein fehlendes oder inkompatibles Modell blockiert die Verarbeitung sichtbar, statt still nichts zu tun. Fehler, Abbruch und Retry gehören zur Queue-/Sitzungslogik.
+
+Quellbereiche: `crates/application/src/transcription.rs` und `transcription/`; `crates/domain/src/transcript.rs`; Adapter: `src/transcription_native.rs`, `src/transcription_fs.rs`, `src/transcription_queue_fs.rs`, `src/transcript_codec.rs`, `src/whisper_models_native.rs`.
+
+## Weiterführende Regeln
+
+- Worker, Abbruch, Shutdown und Wartungspriorität: [Medienverarbeitung](../instructions/PROCESSING.md)
+- SQLite und Neuaufbau: [Persistenz](../instructions/PERSISTENCE.md)
+- Modell-/Geodaten-Downloads: dortige Anleitungen und die genannten Application-Module

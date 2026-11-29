@@ -77,7 +77,7 @@ Dateibezogene YAMLs liegen einheitlich unter **`yaml/Jahr/Monat/<Dateiname.ext>.
 - **HEIC und Kamera-RAW fehlen derzeit.** Unterstützt sind JPEG, PNG, WebP, TIFF, GIF und BMP; Video-/Audioformate hängen von den macOS-Codecs ab.
 - Die Anwendung ist noch nicht auf andere Betriebssysteme portiert. Umfassende Bildbearbeitung ist nicht enthalten.
 - Audioabschnitte können während der Hintergrundprüfung ihre Breite ändern; lückenlose Übergänge sind nicht garantiert.
-- Große Sammlungen werden schrittweise geladen. Cache-, Dateigrößen- und weitere Robustheitsgrenzen stehen im [Benutzerhandbuch](docs/USER_GUIDE.md) und in der [Architekturdokumentation](ARCHITECTURE.md).
+- Große Sammlungen werden schrittweise geladen. Cache-, Dateigrößen- und weitere Robustheitsgrenzen stehen im [Benutzerhandbuch](docs/USER_GUIDE.md) und in der [Architekturdokumentation](docs/ARCHITECTURE.md).
 
 ## Entwicklung
 
@@ -93,7 +93,7 @@ cargo build --workspace
 ```
 
 - [Benutzerhandbuch](docs/USER_GUIDE.md)
-- [Architektur](ARCHITECTURE.md) und [Architekturreview](docs/ARCHITECTURE_REVIEW.md)
+- [Architekturdokumentation](docs/ARCHITECTURE.md) und [Architekturreview](docs/ARCHITECTURE_REVIEW.md)
 - [Designsystem](docs/DESIGN.md) und [Screenshot-Dokumentation](docs/screenshots/README.md)
 - [Projektregeln](AGENTS.md)
 

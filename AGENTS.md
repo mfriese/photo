@@ -16,13 +16,8 @@
 - Abschluss knapp: Ergebnis, tatsächlich ausgeführte Prüfungen und relevante Einschränkungen. Manuelle Sichtprüfung nur behaupten, wenn durchgeführt.
 
 ## Architektur und DDD
-- Abhängigkeiten: Desktop → Application → Domain. Desktop darf Domain verwenden; keine Rückabhängigkeiten.
-- `crates/domain`: fachliche Identitäten, Value Objects, Invarianten, Benennung, Datums-/Filterregeln. Nur chrono als externe Abhängigkeit; kein I/O, SQL, GUI, serde oder unsafe.
-- `crates/application`: Anwendungsfälle, Sitzungen, Workflow, Abbruch und frameworkfreie technische Ports. Nur Domain als Abhängigkeit; keine konkreten Adapter, Dateisystem-/SQL-/GUI-Implementierungen oder unsafe.
-- Äußere Desktop-Adapter: Dateisystem, YAML/plist, SQLite, EXIF, Decoder, Whisper, FFI/macOS. Produktionsadapter ausschließlich in `main` verdrahten und injizieren; keine versteckte Erzeugung konkreter Adapter in UI oder anderen Adaptern.
-- Präsentation rendert, sammelt Eingaben und hält Darstellungszustand. Keine mehrstufigen Fachabläufe, Speicherregeln oder Textanalyse von Logs als Workflowsteuerung. Gemeinsame Bearbeitungsaktionen über Command-Katalog/Dispatcher.
-- Validierte Konstruktoren/private Felder für Invarianten; technische Snapshots/Lesemodelle dürfen einfache DTOs bleiben. Fachliche Regeln nicht zwischen Rust und nativer UI duplizieren.
-- Hintergrundarbeit: begrenzte Worker/Kanäle, definierter Abschluss/Fehler/Abbruch, Root und Generation gegen veraltete Ergebnisse, Ressourcenfreigabe auch bei Kanalfehlern. Keine blockierenden Scans/Decodierung im UI-Thread.
+- Grobe Abhängigkeitsrichtung: Desktop → Application → Domain; Präsentation und Infrastruktur liegen außen.
+- Zuständigkeiten, Ports, Datenflüsse und Abläufe stehen in der [Architekturdokumentation](docs/ARCHITECTURE.md). Bei Änderungen die passenden Abschnitte als Orientierung heranziehen und den tatsächlichen Quellstand prüfen.
 
 ## Unverzichtbarer Datenschutz und Datenbestand
 - **Keine echte Benutzerbibliothek für Tests verwenden, verändern oder automatisch öffnen.** Ausschließlich RAM-/temporäre Fixtures; keine echten Mikrofone, Papierkorb- oder Preferences-Aktionen in Standardtests.
@@ -40,7 +35,7 @@
 | Raster, Baum, Dialoge, Theme, native Controls | [Oberfläche](docs/instructions/UI.md) |
 | App-Bundle, Icon, Installation, Distribution | [Paketierung](docs/instructions/PACKAGING.md) |
 
-Bei übergreifenden Änderungen mehrere passende Anleitungen lesen. `ARCHITECTURE.md` und `docs/ARCHITECTURE_REVIEW.md` sind vertiefende Entwurfs-/Reviewreferenzen, keine Pflichtlektüre für jede Aufgabe. Bei Widersprüchen gelten diese Arbeitsregeln und die aktuellen Detailanleitungen vor historischen Beschreibungen; explizite Benutzeraufträge haben Vorrang.
+Bei übergreifenden Änderungen mehrere passende Anleitungen lesen. Die Architekturdokumentation muss bei Codeänderungen in den betroffenen Bereichen auf Aktualität geprüft werden; eine vollständige Architektur- oder Reviewlektüre ist für unabhängige Änderungen nicht erforderlich. `docs/ARCHITECTURE_REVIEW.md` ist eine vertiefende Reviewreferenz, keine Implementierungsgarantie. Bei Widersprüchen gelten diese Arbeitsregeln und die aktuellen Detailanleitungen vor historischen Beschreibungen; explizite Benutzeraufträge haben Vorrang.
 
 ## Prüfungen nach Risiko
 - **Nur Dokumentation:** Links, Widersprüche und `git diff --check` prüfen. Keine Rust-/nativen Tests und keinen App-Build allein wegen Prosa starten.
@@ -53,6 +48,7 @@ Bei übergreifenden Änderungen mehrere passende Anleitungen lesen. `ARCHITECTUR
 
 ## Dokumentation aktuell halten
 - Regeln am passenden bestehenden Ort korrigieren, keine chronologischen Anhänge oder widersprüchlichen Doppelregeln anhäufen. AGENTS.md bleibt ein kompakter Einstieg; Details nur in der passenden Anleitung.
-- README bleibt kurz und für GitHub-Besucher verständlich. Bei merklichen Funktions-/Bedienungsänderungen aktualisieren; ARCHITECTURE.md nur bei wesentlichen Strukturentscheidungen.
+- Die Architekturdokumentation unter [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) und [docs/architecture/](docs/architecture/) muss den aktuellen Quellstand und das tatsächliche Verhalten der Anwendung widerspiegeln. Bei jeder Codeänderung sind die betroffenen Architektur- und Ablaufdokumente auf Aktualität zu prüfen und bei Bedarf im selben Arbeitsgang anzupassen. Neue oder geänderte Abläufe, Domänenverantwortungen, Schichtengrenzen und Datenflüsse dürfen nicht dauerhaft undokumentiert bleiben. Aussagen anhand des aktuellen Codes prüfen; Dokumentation ist keine Implementierungsgarantie. Detailverträge bleiben in den jeweils verlinkten Anleitungen maßgeblich.
+- README bleibt kurz und für GitHub-Besucher verständlich. Bei merklichen Funktions-/Bedienungsänderungen aktualisieren; Architektur- und Ablaufdokumente gemäß obiger Pflegepflicht für die betroffenen Änderungen aktualisieren.
 - README samt Screenshots regelmäßig nach größeren sichtbaren Änderungen aktualisieren; Screenshots mit relativen GitHub-tauglichen Pfaden und ausschließlich Demodaten. **Screenshots sind derzeit auf Benutzerwunsch ausgesetzt** und erst nach neuer Freigabe zu erstellen.
 - Neue Chats sollen Aufgabe, betroffene Anleitung, Code und Tests benötigen, nicht die gesamte Entwicklungsgeschichte. Offene wesentliche Einschränkungen am zuständigen Dokument festhalten, keine unnötige zweite Statusdatenbank anlegen.
