@@ -5,6 +5,7 @@ use photosuite_application::organization::{Action, Change, OrganizationSession};
 pub(super) struct TagOptionsCache {
     pub version: (u64, u64),
     pub count: usize,
+    pub loading: bool,
     pub tags: Vec<String>,
 }
 #[derive(Default)]

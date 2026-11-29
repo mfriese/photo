@@ -24,6 +24,7 @@ mod wall;
 use crate::domain::Media;
 use eframe::egui;
 use std::path::PathBuf;
+const INVENTORY_FACET_REFRESH_INTERVAL: usize = 4096;
 #[cfg(test)]
 use std::sync::mpsc;
 pub struct Suite {
@@ -43,7 +44,7 @@ pub struct Suite {
     geo_sweep: photosuite_application::geo_sweep::Session,
     place_filter: photosuite_application::place_filter::Session,
     place_scope: Option<(Option<PathBuf>, Option<String>)>,
-    place_refresh: Option<(usize, bool, usize)>,
+    place_refresh: Option<(bool, bool)>,
     place_dataset: Option<String>,
     place_options: Option<library::PlaceOptionsCache>,
     index_maintenance: photosuite_application::library_index::Session,
@@ -84,6 +85,8 @@ pub struct Suite {
     services: crate::application::Services,
     root: Option<PathBuf>,
     items: Vec<Media>,
+    all_media_indices: std::sync::Arc<Vec<usize>>,
+    media_indexed_item_count: usize,
     query: String,
     group: Option<String>,
     size: usize,
@@ -174,6 +177,8 @@ impl Suite {
             self.persist_preferences();
         }
         self.items.clear();
+        self.all_media_indices = std::sync::Arc::new(Vec::new());
+        self.media_indexed_item_count = 0;
         self.gallery.selection.clear();
         self.gallery.removed.clear();
         self.gallery.deferred.clear();
@@ -400,37 +405,65 @@ impl Suite {
         }
     }
     fn visible(&self) -> Vec<usize> {
+        self.visible_shared().as_ref().clone()
+    }
+
+    fn visible_shared(&self) -> std::sync::Arc<Vec<usize>> {
         let base = self.unfiltered_visible();
-        let tagged = match (self.organization.root(), self.organization.catalog()) {
-            (Some(root), Some(catalog)) => photosuite_application::organization::filter_all(
-                &self.items,
-                root,
-                catalog,
-                &base,
-                &self.tag_view.filters,
-            ),
-            _ => base,
+        if self.tag_view.filters.is_empty() && self.place_filter.selected.is_empty() {
+            return base;
+        }
+        let tagged = if self.tag_view.filters.is_empty() {
+            base.as_ref().clone()
+        } else {
+            match (self.organization.root(), self.organization.catalog()) {
+                (Some(root), Some(catalog)) => photosuite_application::organization::filter_all(
+                    &self.items,
+                    root,
+                    catalog,
+                    &base,
+                    &self.tag_view.filters,
+                ),
+                _ => base.as_ref().clone(),
+            }
         };
-        let mut visible = match &self.root {
-            Some(root) => self.place_filter.catalog().filter(
+        let visible = match (&self.root, self.place_filter.selected.is_empty()) {
+            (Some(root), false) => self.place_filter.catalog().filter(
                 &self.items,
                 root,
                 &tagged,
                 &self.place_filter.selected,
             ),
-            None => tagged,
+            _ => tagged,
         };
-        self.media_dates.sort_newest(&self.items, &mut visible);
-        visible
+        std::sync::Arc::new(visible)
     }
 
-    fn unfiltered_visible(&self) -> Vec<usize> {
-        crate::application::visible(
+    fn unfiltered_visible(&self) -> std::sync::Arc<Vec<usize>> {
+        if self.query.is_empty()
+            && self.group.is_none()
+            && !self.videos_only
+            && self.media_indexed_item_count == self.items.len()
+        {
+            return self.all_media_indices.clone();
+        }
+        std::sync::Arc::new(photosuite_application::application::visible_unsorted(
             &self.items,
             &self.query,
             self.group.as_deref(),
             self.videos_only,
-        )
+        ))
+    }
+
+    fn rebuild_media_indices(&mut self) {
+        self.all_media_indices = std::sync::Arc::new(
+            self.items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, media)| (!media.is_audio()).then_some(index))
+                .collect(),
+        );
+        self.media_indexed_item_count = self.items.len();
     }
 }
 impl eframe::App for Suite {
@@ -460,11 +493,7 @@ impl eframe::App for Suite {
         {
             self.load_library(root, true, true);
         }
-        let place_refresh = (
-            self.geo_sweep.progress().checked,
-            self.photo_location.busy(),
-            self.items.len(),
-        );
+        let place_refresh = (self.geo_sweep.complete(), self.photo_location.busy());
         if self.place_refresh != Some(place_refresh) {
             self.place_filter.refresh();
             self.place_refresh = Some(place_refresh);
@@ -570,6 +599,7 @@ impl eframe::App for Suite {
                                 .iter()
                                 .any(|path| path.as_path() == media.path())
                         });
+                        self.rebuild_media_indices();
                         self.selected = selected_path.and_then(|path| {
                             self.items.iter().position(|media| media.path() == path)
                         });
@@ -606,7 +636,12 @@ impl eframe::App for Suite {
         self.poll_transcription_queue(ctx);
         if self.collection.is_loading() {
             let progress = self.collection.progress();
-            self.status = if let Some(year) = &progress.current_partition {
+            self.status = if progress.publishing_snapshot {
+                format!(
+                    "Bibliotheksbestand · SQLite wird aktualisiert · {} Medien",
+                    progress.media_loaded
+                )
+            } else if let Some(year) = &progress.current_partition {
                 format!(
                     "Bibliotheksbestand · Jahr {year} · {} von {} Jahren · {} Einträge geprüft",
                     progress.partitions_completed,
@@ -640,7 +675,7 @@ impl eframe::App for Suite {
         self.status_bar(ctx);
         self.library_sidebar(ctx);
         self.prepare_tag_filter();
-        let visible = self.visible();
+        let visible = self.visible_shared();
         self.photo_wall(ctx, &visible);
         self.date_correction_dialog(ctx);
         let viewer_visible = self.viewer_items(&visible);
@@ -810,6 +845,8 @@ pub fn create(
         services,
         root: None,
         items: Vec::new(),
+        all_media_indices: std::sync::Arc::new(Vec::new()),
+        media_indexed_item_count: 0,
         query: String::new(),
         group: None,
         selected: None,

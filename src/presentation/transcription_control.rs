@@ -291,7 +291,9 @@ impl Suite {
                     } else {
                         "Bibliotheksbestand"
                     });
-                    if let Some(year) = &progress.current_partition {
+                    if progress.publishing_snapshot {
+                        ui.label("SQLite-Inventar wird gespeichert …");
+                    } else if let Some(year) = &progress.current_partition {
                         ui.label(format!("Jahr {year}")).on_hover_text(format!(
                             "{} Einträge geprüft · {} Medien geladen",
                             progress.entries_inspected, progress.media_loaded
@@ -305,12 +307,20 @@ impl Suite {
                 if progress.partitions_total > 0 {
                     let fraction =
                         progress.partitions_completed as f32 / progress.partitions_total as f32;
-                    ui.add(egui::ProgressBar::new(fraction.clamp(0., 1.)).text(format!(
-                        "{} / {} Jahre · {} Medien",
-                        progress.partitions_completed,
-                        progress.partitions_total,
-                        progress.media_loaded
-                    )));
+                    let label = if progress.publishing_snapshot {
+                        format!(
+                            "{} Medien · SQLite wird aktualisiert",
+                            progress.media_loaded
+                        )
+                    } else {
+                        format!(
+                            "{} / {} Jahre · {} Medien",
+                            progress.partitions_completed,
+                            progress.partitions_total,
+                            progress.media_loaded
+                        )
+                    };
+                    ui.add(egui::ProgressBar::new(fraction.clamp(0., 1.)).text(label));
                 }
                 if let Some(warning) = &progress.cache_warning {
                     ui.colored_label(crate::theme::DANGER, "Datenbankcache nicht nutzbar");

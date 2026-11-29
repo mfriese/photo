@@ -265,7 +265,7 @@ impl Database {
                 return Ok(None);
             }
             let mut statement =
-                connection.prepare("SELECT path FROM collection_inventory ORDER BY path")?;
+                connection.prepare("SELECT path FROM collection_inventory ORDER BY path DESC")?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map(Some)
         })
@@ -510,7 +510,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             db.collection_inventory(root.path()).unwrap(),
-            Some(vec!["2024/01/a.jpg".into(), "2025/02/b.mov".into()])
+            Some(vec!["2025/02/b.mov".into(), "2024/01/a.jpg".into()])
         );
 
         let cancelled = std::sync::atomic::AtomicBool::new(true);
@@ -520,7 +520,7 @@ mod tests {
         );
         assert_eq!(
             db.collection_inventory(root.path()).unwrap(),
-            Some(vec!["2024/01/a.jpg".into(), "2025/02/b.mov".into()])
+            Some(vec!["2025/02/b.mov".into(), "2024/01/a.jpg".into()])
         );
         db.replace_collection_inventory(root.path(), &[], &cancel)
             .unwrap();

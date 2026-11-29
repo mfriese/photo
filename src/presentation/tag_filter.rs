@@ -13,14 +13,21 @@ impl Suite {
             return;
         };
         let version = self.organization.version();
-        if self
-            .tag_view
-            .options_cache
-            .as_ref()
-            .is_none_or(|c| c.version != version || c.count != self.items.len())
-        {
-            let candidates =
-                crate::application::visible(&self.items, "", self.group.as_deref(), false);
+        let loading = self.collection.is_loading();
+        if self.tag_view.options_cache.as_ref().is_none_or(|c| {
+            c.version != version
+                || c.loading != loading
+                || (c.count != self.items.len()
+                    && (!loading
+                        || c.count / super::INVENTORY_FACET_REFRESH_INTERVAL
+                            != self.items.len() / super::INVENTORY_FACET_REFRESH_INTERVAL))
+        }) {
+            let candidates = photosuite_application::application::visible_unsorted(
+                &self.items,
+                "",
+                self.group.as_deref(),
+                false,
+            );
             let tags = photosuite_application::organization::available_tags(
                 &self.items,
                 root,
@@ -30,6 +37,7 @@ impl Suite {
             self.tag_view.options_cache = Some(super::tags::TagOptionsCache {
                 version,
                 count: self.items.len(),
+                loading,
                 tags,
             });
         }

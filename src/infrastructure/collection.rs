@@ -16,7 +16,8 @@ impl MediaRepository for FileSystemRepository {
         let paths = match database.collection_inventory(root)? {
             Some(paths) => paths,
             None => database.read(root, |connection| {
-                let mut statement = connection.prepare("SELECT path FROM media ORDER BY path")?;
+                let mut statement =
+                    connection.prepare("SELECT path FROM media ORDER BY path DESC")?;
                 let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
             })?,
@@ -176,6 +177,7 @@ impl FileSystemRepository {
         for entry in walkdir::WalkDir::new(directory)
             .follow_links(false)
             .max_depth(depth)
+            .sort_by(|left, right| right.file_name().cmp(left.file_name()))
             .into_iter()
             .filter_entry(|entry| {
                 !(entry.path().parent() == Some(root)
@@ -235,7 +237,7 @@ impl FileSystemRepository {
             }
 
             if items.len() >= MEDIA_BATCH_SIZE {
-                items.sort_by(|a, b| a.path().cmp(b.path()));
+                items.sort_by(|a, b| b.path().cmp(a.path()));
                 let batch = std::mem::take(&mut items);
                 let batch_errors = std::mem::take(&mut errors);
                 if !emit(batch, batch_errors, entries_seen) {
@@ -247,7 +249,7 @@ impl FileSystemRepository {
                 return false;
             }
         }
-        items.sort_by(|a, b| a.path().cmp(b.path()));
+        items.sort_by(|a, b| b.path().cmp(a.path()));
         emit(items, errors, entries_seen)
     }
 
@@ -335,6 +337,7 @@ mod tests {
         };
         let mut batch_sizes = Vec::new();
         let mut inspected = Vec::new();
+        let mut paths = Vec::new();
         let complete = repository.scan_partition_streaming(
             directory.path(),
             "2026",
@@ -343,6 +346,7 @@ mod tests {
                 assert_eq!(errors, 0);
                 batch_sizes.push(items.len());
                 inspected.push(count);
+                paths.extend(items.iter().map(|media| media.path().to_owned()));
                 true
             },
         );
@@ -351,6 +355,11 @@ mod tests {
         assert!(batch_sizes.iter().all(|size| *size <= 128));
         assert!(batch_sizes.len() >= 3);
         assert!(inspected.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(
+            paths.windows(2).all(|pair| pair[0] > pair[1]),
+            "first out-of-order pair: {:?}",
+            paths.windows(2).find(|pair| pair[0] <= pair[1])
+        );
     }
 
     #[test]

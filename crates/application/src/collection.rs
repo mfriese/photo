@@ -19,6 +19,7 @@ enum Event {
     Index(Vec<String>),
     Started(String),
     Progress { inspected: usize },
+    PublishingSnapshot,
     Batch(Vec<Media>, usize, usize),
     PartitionComplete(String),
     Failed(String),
@@ -50,6 +51,7 @@ pub struct CollectionProgress {
     pub current_partition: Option<String>,
     pub entries_inspected: usize,
     pub media_loaded: usize,
+    pub publishing_snapshot: bool,
     pub cached_snapshot: bool,
     pub cache_warning: Option<String>,
 }
@@ -159,6 +161,9 @@ impl CollectionSession {
             let Some(mut remaining) = indexed else {
                 let (items, errors) = request.repository.scan_cancellable(&root, &scan_stop);
                 if errors == 0 && !stop.load(Ordering::Relaxed) {
+                    if sender.send(Event::PublishingSnapshot).is_err() {
+                        return;
+                    }
                     let paths = items
                         .iter()
                         .map(|item| item.path().to_owned())
@@ -239,6 +244,9 @@ impl CollectionSession {
             }
             if !stop.load(Ordering::Relaxed) && scan_errors == 0 {
                 let paths = inventory_paths.into_iter().collect::<Vec<_>>();
+                if sender.send(Event::PublishingSnapshot).is_err() {
+                    return;
+                }
                 if let Err(error) = request
                     .repository
                     .store_collection_inventory(&root, &paths, &stop)
@@ -313,6 +321,10 @@ impl CollectionSession {
             }
             Ok(Event::Progress { inspected }) => {
                 self.progress.entries_inspected = inspected;
+                None
+            }
+            Ok(Event::PublishingSnapshot) => {
+                self.progress.publishing_snapshot = true;
                 None
             }
             Ok(Event::Batch(items, errors, inspected)) => {
@@ -625,6 +637,69 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(loaded, 300);
+    }
+
+    #[test]
+    fn snapshot_publication_has_an_explicit_progress_phase() {
+        struct SlowPublisher {
+            writing: AtomicBool,
+            release: AtomicBool,
+        }
+        impl MediaRepository for SlowPublisher {
+            fn scan(&self, _: &Path) -> (Vec<Media>, usize) {
+                panic!("partition streaming should be used")
+            }
+            fn partitions(&self, _: &Path) -> Result<Option<Vec<String>>, String> {
+                Ok(Some(vec!["2026".into()]))
+            }
+            fn scan_partition_streaming(
+                &self,
+                root: &Path,
+                _: &str,
+                _: &AtomicBool,
+                emit: &mut dyn FnMut(Vec<Media>, usize, usize) -> bool,
+            ) -> bool {
+                emit(
+                    vec![Media::from_path(root.join("2026/photo.jpg"), "2026/01".into()).unwrap()],
+                    0,
+                    1,
+                )
+            }
+            fn store_collection_inventory(
+                &self,
+                _: &Path,
+                _: &[PathBuf],
+                _: &AtomicBool,
+            ) -> Result<(), String> {
+                self.writing.store(true, Ordering::SeqCst);
+                while !self.release.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                Ok(())
+            }
+        }
+
+        let repository = Arc::new(SlowPublisher {
+            writing: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+        let mut session = CollectionSession::default();
+        session.request(repository.clone(), "library".into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.progress().publishing_snapshot {
+            session.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(repository.writing.load(Ordering::SeqCst));
+        assert!(session.is_loading());
+
+        repository.release.store(true, Ordering::SeqCst);
+        while session.is_loading() {
+            session.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
 
     #[test]

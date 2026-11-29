@@ -8,8 +8,8 @@ Die folgenden Abläufe beschreiben den fachlichen Weg durch die Anwendung. Sie n
 2. Application prüft, ob eine Aufnahme ungespeichert ist. Falls ja, wird der Wechsel abgelehnt, damit der Nutzer erst speichert oder verwirft.
 3. Beim Wechsel werden bibliotheksgebundene Verarbeitungssitzungen abgebrochen/zurückgesetzt und Wiedergabe beendet.
 4. Tag- und Kommentarstände werden aus ihren Cache-/Quellen geladen; Audio-, Datums-, Einstellungs- und Ortsdienste werden auf den neuen Root ausgerichtet.
-5. Ein zuletzt vollständig bestätigter Inventarsnapshot aus SQLite erscheint sofort vorläufig. Der Sammlungsworker gleicht ihn im Hintergrund mit dem Dateisystem ab und streamt höchstens 128 Medien pro Batch in die Galerie. Die Queue zeigt aktuellen Bereich, geprüfte Einträge und geladene Medien; ein sichtbarer Jahresbereich kann den Scan priorisieren.
-6. Nur nach vollständigem Scan ohne Lesefehler ersetzt der Worker den SQLite-Inventarsnapshot; veraltete vorläufige Einträge werden dann aus der Galerie entfernt. Verarbeitungsdienste gleichen abgeleitete Indizes anschließend mit dem bestätigten Bestand ab.
+5. Ein zuletzt vollständig bestätigter Inventarsnapshot aus SQLite erscheint sofort vorläufig. Der Sammlungsworker gleicht ihn im Hintergrund mit dem Dateisystem ab und streamt höchstens 128 Medien pro Batch in absteigender Pfadreihenfolge direkt in die Galerie. Es gibt keine globale Nachsortierung oder wiederholte Volliteration der vollständigen Bibliothek pro Frame; Tag-/Ortsoptionen werden gebündelt aktualisiert. Die Queue zeigt aktuellen Bereich, geprüfte Einträge und geladene Medien; ein sichtbarer Jahresbereich kann den Scan priorisieren.
+6. Nur nach vollständigem Scan ohne Lesefehler ersetzt der Worker den SQLite-Inventarsnapshot; diese Schreibphase wird in der Queue angezeigt. Veraltete vorläufige Einträge werden dann aus der Galerie entfernt. Verarbeitungsdienste gleichen abgeleitete Indizes anschließend mit dem bestätigten Bestand ab.
 
 Kernstellen: `crates/application/src/library_opening.rs`, `collection.rs`, `src/presentation.rs`.
 
