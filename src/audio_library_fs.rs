@@ -64,6 +64,7 @@ impl AudioLibrary {
         stop: &AtomicBool,
         progress: &dyn Fn(Progress),
     ) -> Result<Inventory, String> {
+        let _phase = crate::diagnostics::operation(root, "audio.scan_inventory");
         let mut years = Vec::new();
         for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
             check(stop)?;
@@ -79,23 +80,39 @@ impl AudioLibrary {
         }
         years.sort();
         let total = years.len();
+        crate::diagnostics::event(root, format!("audio.scan.begin years={total}"));
         let mut files = BTreeMap::new();
         for (index, year) in years.into_iter().enumerate() {
             if !self.priority.wait_background(stop) {
                 return Err("Abgebrochen".into());
             }
-            files.extend(self.durations.inventory(&year, stop)?);
+            let started = std::time::Instant::now();
+            let year_files = self.durations.inventory(&year, stop)?;
+            let added = year_files.len();
+            files.extend(year_files);
+            crate::diagnostics::event(
+                root,
+                format!(
+                    "audio.scan.year complete={}/{} entries={} elapsed_ms={}",
+                    index + 1,
+                    total,
+                    added,
+                    started.elapsed().as_millis()
+                ),
+            );
             progress(Progress {
                 checked: index + 1,
                 total,
                 current: Some(year),
             });
         }
+        crate::diagnostics::event(root, format!("audio.scan.complete files={}", files.len()));
         Ok(files)
     }
 }
 impl Repository for AudioLibrary {
     fn read(&self, root: &Path) -> Result<Snapshot, String> {
+        let _phase = crate::diagnostics::operation(root, "audio.sqlite_snapshot_read");
         self.database.read(root, |db| {
             let warnings = self
                 .issues
@@ -219,9 +236,14 @@ impl Repository for AudioLibrary {
         stop: &AtomicBool,
         progress: &dyn Fn(Progress),
     ) -> Result<(), String> {
+        let _phase = crate::diagnostics::operation(root, format!("audio.stage.{}", stage.label()));
         match stage {
             Stage::Inventory => {
                 let files = self.scan(root, stop, progress)?;
+                crate::diagnostics::event(
+                    root,
+                    format!("audio.inventory.sqlite_write.begin files={}", files.len()),
+                );
                 check(stop)?;
                 *self
                     .issues
@@ -244,6 +266,7 @@ impl Repository for AudioLibrary {
                     )?;
                     Ok(())
                 })?;
+                crate::diagnostics::event(root, "audio.inventory.sqlite_write.complete");
                 *self
                     .pending
                     .lock()
@@ -272,6 +295,8 @@ impl Repository for AudioLibrary {
                 for group in cache.groups(&paths) {
                     check(stop)?;
                     let snapshot = cache.load(&group, stop)?;
+                    let group_started = std::time::Instant::now();
+                    let group_checked_before = checked;
                     let result = photosuite_application::duration_cache::reconcile_loaded_reporting(
                         &cache,
                         &group,
@@ -295,6 +320,16 @@ impl Repository for AudioLibrary {
                         },
                     );
                     errors.extend(result?);
+                    crate::diagnostics::event(
+                        root,
+                        format!(
+                            "audio.duration_group complete={} total={} entries={} elapsed_ms={}",
+                            checked,
+                            total,
+                            checked - group_checked_before,
+                            group_started.elapsed().as_millis()
+                        ),
+                    );
                 }
                 check(stop)?;
                 progress(Progress {
@@ -340,12 +375,17 @@ impl Repository for AudioLibrary {
             }
             Stage::Years => {
                 let years = photosuite_application::audio_library::year_totals(&self.read(root)?);
+                crate::diagnostics::event(
+                    root,
+                    format!("audio.years.sqlite_write.begin rows={}", years.len()),
+                );
                 check(stop)?;
                 self.database.transaction(root,|tx| {
                     tx.execute_batch("CREATE TABLE IF NOT EXISTS audio_year_blocks(year TEXT PRIMARY KEY,seconds REAL NOT NULL CHECK(seconds>0)) STRICT; DELETE FROM audio_year_blocks;")?;
                     for (year,seconds) in years { check(stop).map_err(library_db::invalid)?; tx.prepare_cached("INSERT INTO audio_year_blocks VALUES(?1,?2)")?.execute((year,seconds))?; }
                     Ok(())
                 })?;
+                crate::diagnostics::event(root, "audio.years.sqlite_write.complete");
                 *self
                     .pending
                     .lock()

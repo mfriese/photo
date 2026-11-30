@@ -1,5 +1,6 @@
 mod application_icon;
 mod date_correction_fs;
+mod diagnostics;
 use photosuite_application::{application, import, ports};
 use photosuite_domain as domain;
 use photosuite_domain::commands;
@@ -73,6 +74,7 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    diagnostics::install();
     let priority =
         std::sync::Arc::new(photosuite_application::work_priority::WorkPriority::default());
     let audio_source = std::sync::Arc::new(audio::NativeAudioSource {

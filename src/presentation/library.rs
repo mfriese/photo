@@ -3,6 +3,7 @@ use eframe::egui;
 pub(super) struct PlaceOptionsCache {
     revision: u64,
     count: usize,
+    loading: bool,
     group: Option<String>,
     rows: Vec<photosuite_application::place_filter::CountryOption>,
 }
@@ -58,7 +59,7 @@ impl super::Suite {
                 let mut years = self.collection.groups().clone();
                 for (year,months) in photosuite_application::date_correction::groups(&self.date_corrections.catalog) {years.entry(year).or_default().extend(months);}
                 // Tests and a manually supplied collection may have no loading session.
-                {
+                if years.is_empty() {
                     for media in &self.items {
                         let group = media.group();
                         let year = group.split(std::path::MAIN_SEPARATOR).next().unwrap_or(group);
@@ -116,10 +117,19 @@ impl super::Suite {
                     ui.push_id("location_facets", |ui| {
                         if theme::filter_heading(ui,"Orte",!self.place_filter.selected.is_empty()) {self.place_filter.selected.clear();}
                         ui.add_space(8.);
-                        if self.place_options.as_ref().is_none_or(|cache|cache.revision!=self.place_filter.revision() || cache.count!=self.items.len() || cache.group!=self.group) {
-                            let candidates=crate::application::visible(&self.items,"",self.group.as_deref(),false);
+                        let loading = self.collection.is_loading();
+                        if self.place_options.as_ref().is_none_or(|cache| {
+                            cache.revision != self.place_filter.revision()
+                                || cache.group != self.group
+                                || cache.loading != loading
+                                || (cache.count != self.items.len()
+                                    && (!loading
+                                        || cache.count / super::INVENTORY_FACET_REFRESH_INTERVAL
+                                            != self.items.len() / super::INVENTORY_FACET_REFRESH_INTERVAL))
+                        }) {
+                            let candidates=photosuite_application::application::visible_unsorted(&self.items,"",self.group.as_deref(),false);
                             let rows=self.root.as_ref().map(|root|self.place_filter.catalog().options_in_scope(&self.items,root,&candidates)).unwrap_or_default();
-                            self.place_options=Some(PlaceOptionsCache {revision:self.place_filter.revision(),count:self.items.len(),group:self.group.clone(),rows});
+                            self.place_options=Some(PlaceOptionsCache {revision:self.place_filter.revision(),count:self.items.len(),loading,group:self.group.clone(),rows});
                         }
                         let options=self.place_options.as_ref().map(|cache|cache.rows.as_slice()).unwrap_or(&[]);
                         if options.is_empty() {

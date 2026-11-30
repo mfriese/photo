@@ -24,6 +24,7 @@ mod wall;
 use crate::domain::Media;
 use eframe::egui;
 use std::path::PathBuf;
+const INVENTORY_FACET_REFRESH_INTERVAL: usize = 4096;
 #[cfg(test)]
 use std::sync::mpsc;
 pub struct Suite {
@@ -43,7 +44,7 @@ pub struct Suite {
     geo_sweep: photosuite_application::geo_sweep::Session,
     place_filter: photosuite_application::place_filter::Session,
     place_scope: Option<(Option<PathBuf>, Option<String>)>,
-    place_refresh: Option<(usize, bool, usize)>,
+    place_refresh: Option<(bool, bool)>,
     place_dataset: Option<String>,
     place_options: Option<library::PlaceOptionsCache>,
     index_maintenance: photosuite_application::library_index::Session,
@@ -84,6 +85,8 @@ pub struct Suite {
     services: crate::application::Services,
     root: Option<PathBuf>,
     items: Vec<Media>,
+    all_media_indices: std::sync::Arc<Vec<usize>>,
+    media_indexed_item_count: usize,
     query: String,
     group: Option<String>,
     size: usize,
@@ -95,6 +98,8 @@ pub struct Suite {
     videos_only: bool,
     square_previews: bool,
     show_library: bool,
+    diagnostics_last_heartbeat: std::time::Instant,
+    diagnostics_processing_state: String,
 }
 impl Suite {
     fn load(&mut self, path: PathBuf) {
@@ -169,11 +174,17 @@ impl Suite {
         self.storyboard.clear();
         self.remember_after_scan = !remember;
         self.root = Some(path.clone());
+        crate::diagnostics::event(
+            &path,
+            format!("library.open refresh_tags={refresh_tags} switched={switched}"),
+        );
         if remember {
             self.preferences.remember_library(path.clone());
             self.persist_preferences();
         }
         self.items.clear();
+        self.all_media_indices = std::sync::Arc::new(Vec::new());
+        self.media_indexed_item_count = 0;
         self.gallery.selection.clear();
         self.gallery.removed.clear();
         self.gallery.deferred.clear();
@@ -400,37 +411,65 @@ impl Suite {
         }
     }
     fn visible(&self) -> Vec<usize> {
+        self.visible_shared().as_ref().clone()
+    }
+
+    fn visible_shared(&self) -> std::sync::Arc<Vec<usize>> {
         let base = self.unfiltered_visible();
-        let tagged = match (self.organization.root(), self.organization.catalog()) {
-            (Some(root), Some(catalog)) => photosuite_application::organization::filter_all(
-                &self.items,
-                root,
-                catalog,
-                &base,
-                &self.tag_view.filters,
-            ),
-            _ => base,
+        if self.tag_view.filters.is_empty() && self.place_filter.selected.is_empty() {
+            return base;
+        }
+        let tagged = if self.tag_view.filters.is_empty() {
+            base.as_ref().clone()
+        } else {
+            match (self.organization.root(), self.organization.catalog()) {
+                (Some(root), Some(catalog)) => photosuite_application::organization::filter_all(
+                    &self.items,
+                    root,
+                    catalog,
+                    &base,
+                    &self.tag_view.filters,
+                ),
+                _ => base.as_ref().clone(),
+            }
         };
-        let mut visible = match &self.root {
-            Some(root) => self.place_filter.catalog().filter(
+        let visible = match (&self.root, self.place_filter.selected.is_empty()) {
+            (Some(root), false) => self.place_filter.catalog().filter(
                 &self.items,
                 root,
                 &tagged,
                 &self.place_filter.selected,
             ),
-            None => tagged,
+            _ => tagged,
         };
-        self.media_dates.sort_newest(&self.items, &mut visible);
-        visible
+        std::sync::Arc::new(visible)
     }
 
-    fn unfiltered_visible(&self) -> Vec<usize> {
-        crate::application::visible(
+    fn unfiltered_visible(&self) -> std::sync::Arc<Vec<usize>> {
+        if self.query.is_empty()
+            && self.group.is_none()
+            && !self.videos_only
+            && self.media_indexed_item_count == self.items.len()
+        {
+            return self.all_media_indices.clone();
+        }
+        std::sync::Arc::new(photosuite_application::application::visible_unsorted(
             &self.items,
             &self.query,
             self.group.as_deref(),
             self.videos_only,
-        )
+        ))
+    }
+
+    fn rebuild_media_indices(&mut self) {
+        self.all_media_indices = std::sync::Arc::new(
+            self.items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, media)| (!media.is_audio()).then_some(index))
+                .collect(),
+        );
+        self.media_indexed_item_count = self.items.len();
     }
 }
 impl eframe::App for Suite {
@@ -444,9 +483,60 @@ impl eframe::App for Suite {
         if let Err(error) = self.transcription_queue.shutdown() {
             eprintln!("PhotoSuite beim Beenden: {error}");
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::event(root, "application.exit");
+        }
+        crate::diagnostics::flush();
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let frame_started = std::time::Instant::now();
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.update.start");
+        }
+        let diagnostics_heartbeat_due =
+            self.diagnostics_last_heartbeat.elapsed() >= std::time::Duration::from_secs(3);
+        if diagnostics_heartbeat_due {
+            self.diagnostics_last_heartbeat = std::time::Instant::now();
+            if let Some(root) = self.root.as_deref() {
+                let audio_progress = self.audio_library.progress();
+                let inventory_progress = self
+                    .transcription_seen
+                    .as_ref()
+                    .map(|inventory| inventory.progress());
+                let queue_progress = self.transcription_queue.progress();
+                crate::diagnostics::event(
+                    root,
+                    format!(
+                        "ui.heartbeat items={} status={} collection_loading={} audio_stage={} audio_busy={} audio_progress={}/{} inventory_busy={} inventory_progress={}/{} gps_busy={} gps_progress={}/{} queue_busy={} queue_planning={} queue_held={} queue_mode={:?} queue_phase={:?} queue_progress={:.3}",
+                        self.items.len(),
+                        self.status,
+                        self.collection.is_loading(),
+                        self.audio_library
+                            .stage()
+                            .map_or("none", |stage| stage.label()),
+                        self.audio_library.busy(),
+                        audio_progress.checked,
+                        audio_progress.total,
+                        self.transcription_seen
+                            .as_ref()
+                            .is_some_and(|inventory| inventory.busy()),
+                        inventory_progress.map_or(0, |progress| progress.checked),
+                        inventory_progress.map_or(0, |progress| progress.total),
+                        self.geo_sweep.busy(),
+                        self.geo_sweep.progress().checked,
+                        self.geo_sweep.progress().total,
+                        self.transcription_queue.busy(),
+                        self.transcription_queue.planning(),
+                        self.transcription_queue.held(),
+                        self.transcription_queue.mode(),
+                        queue_progress.phase,
+                        queue_progress.fraction,
+                    ),
+                );
+                crate::diagnostics::event(root, "ui.update.begin");
+            }
+        }
         self.poll_date_corrections(ctx);
         self.index_maintenance.poll();
         if self.index_maintenance.busy() {
@@ -460,11 +550,7 @@ impl eframe::App for Suite {
         {
             self.load_library(root, true, true);
         }
-        let place_refresh = (
-            self.geo_sweep.progress().checked,
-            self.photo_location.busy(),
-            self.items.len(),
-        );
+        let place_refresh = (self.geo_sweep.complete(), self.photo_location.busy());
         if self.place_refresh != Some(place_refresh) {
             self.place_filter.refresh();
             self.place_refresh = Some(place_refresh);
@@ -551,11 +637,36 @@ impl eframe::App for Suite {
         }
         let mut pending = self.local_media_commands(ctx);
         self.poll_library_settings(ctx);
+        let collection_poll_started = std::time::Instant::now();
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.collection.poll");
+        }
         if let Some(result) = self.collection.poll() {
             match result {
                 Ok(collection) => {
+                    let batch_items = collection.items.len();
+                    let removed_items = collection.removed.len();
                     self.transcription_complete =
                         !self.collection.is_loading() && collection.unreadable == 0;
+                    if !collection.removed.is_empty() {
+                        let removed: std::collections::HashSet<_> =
+                            collection.removed.into_iter().collect();
+                        let selected_path = self
+                            .selected
+                            .and_then(|index| self.items.get(index))
+                            .map(|media| media.path().to_owned());
+                        for path in &removed {
+                            self.known_media.remove(path);
+                        }
+                        self.items.retain(|media| !removed.contains(media.path()));
+                        self.rebuild_media_indices();
+                        self.selected = selected_path.and_then(|path| {
+                            self.items.iter().position(|media| media.path() == path)
+                        });
+                        if self.selected.is_none() {
+                            self.storyboard.clear();
+                        }
+                    }
                     if self.audio_library.complete() {
                         self.organization.observe_media(
                             &collection.root,
@@ -567,10 +678,22 @@ impl eframe::App for Suite {
                         self.accept_collection_media(&collection.root, media);
                     }
                     self.status = if collection.unreadable == 0 {
-                        "Bereit".into()
+                        "Bibliothek bereit".into()
                     } else {
                         format!("{} nicht lesbare Einträge", collection.unreadable)
                     };
+                    if let Some(root) = self.root.as_deref() {
+                        crate::diagnostics::event(
+                            root,
+                            format!(
+                                "collection.event batch_items={batch_items} total_items={} removed_items={removed_items} unreadable={} loading={} inventory_complete={}",
+                                self.items.len(),
+                                collection.unreadable,
+                                self.collection.is_loading(),
+                                self.transcription_complete,
+                            ),
+                        );
+                    }
                     if self.remember_after_scan
                         && (collection.unreadable == 0 || !self.items.is_empty())
                     {
@@ -578,13 +701,59 @@ impl eframe::App for Suite {
                         self.persist_location();
                     }
                 }
-                Err(error) => self.status = error,
+                Err(error) => {
+                    if let Some(root) = self.root.as_deref() {
+                        crate::diagnostics::event(root, format!("collection.error {error}"));
+                    }
+                    self.status = error;
+                }
             }
             self.remember_after_scan = false;
         }
+        let collection_poll_ms = collection_poll_started.elapsed().as_millis();
+        if collection_poll_ms >= 50
+            && let Some(root) = self.root.as_deref()
+        {
+            crate::diagnostics::event(
+                root,
+                format!("ui.collection_poll.slow elapsed_ms={collection_poll_ms}"),
+            );
+        }
+        if diagnostics_heartbeat_due && let Some(root) = self.root.as_deref() {
+            crate::diagnostics::event(root, "ui.processing_tick.begin");
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.processing.maintenance");
+        }
         self.poll_transcription_queue(ctx);
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.processing.complete");
+        }
+        if diagnostics_heartbeat_due && let Some(root) = self.root.as_deref() {
+            crate::diagnostics::event(root, "ui.processing_tick.end");
+        }
         if self.collection.is_loading() {
-            self.status = "Weitere Jahre werden gelesen …".into();
+            let progress = self.collection.progress();
+            self.status = if progress.publishing_snapshot {
+                format!(
+                    "Bibliotheksbestand · SQLite wird aktualisiert · {} Medien",
+                    progress.media_loaded
+                )
+            } else if let Some(year) = &progress.current_partition {
+                format!(
+                    "Bibliotheksbestand · Jahr {year} · {} von {} Jahren · {} Einträge geprüft",
+                    progress.partitions_completed,
+                    progress.partitions_total,
+                    progress.entries_inspected
+                )
+            } else if progress.partitions_total > 0 {
+                format!(
+                    "Bibliotheksbestand · {} von {} Jahren · {} Medien geladen",
+                    progress.partitions_completed, progress.partitions_total, progress.media_loaded
+                )
+            } else {
+                "Bibliotheksbestand wird vorbereitet …".into()
+            };
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.native_menu.is_none()
@@ -602,18 +771,36 @@ impl eframe::App for Suite {
         self.window_title(ctx);
         self.search_dialog(ctx);
         self.status_bar(ctx);
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.sidebar");
+        }
         self.library_sidebar(ctx);
         self.prepare_tag_filter();
-        let visible = self.visible();
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.visible_projection");
+        }
+        let visible = self.visible_shared();
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.photo_wall");
+        }
         self.photo_wall(ctx, &visible);
         self.date_correction_dialog(ctx);
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.viewer_projection");
+        }
         let viewer_visible = self.viewer_items(&visible);
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.media_viewer");
+        }
         self.media_viewer(ctx, &viewer_visible, &mut pending);
         if self.selected.is_none() {
             self.storyboard.clear();
         }
         for command in pending {
             self.execute(command, ctx);
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.dialogs");
         }
         self.tag_view.show(ctx, &mut self.organization);
         self.photo_location_dialog(ctx);
@@ -638,6 +825,18 @@ impl eframe::App for Suite {
             self.refresh_changed_library(path);
         }
         self.shortcut_overlay(ctx);
+        let frame_ms = frame_started.elapsed().as_millis();
+        if diagnostics_heartbeat_due && let Some(root) = self.root.as_deref() {
+            crate::diagnostics::event(root, format!("ui.update.end elapsed_ms={frame_ms}"));
+        }
+        if frame_ms >= 100
+            && let Some(root) = self.root.as_deref()
+        {
+            crate::diagnostics::event(root, format!("ui.frame.slow elapsed_ms={frame_ms}"));
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.update.end");
+        }
     }
 }
 impl Suite {
@@ -770,10 +969,14 @@ pub fn create(
         size: preferences.preview_size,
         square_previews: preferences.square_previews,
         show_library: preferences.show_library,
+        diagnostics_last_heartbeat: std::time::Instant::now(),
+        diagnostics_processing_state: String::new(),
         status: "Start-Einstellungen werden geladen …".into(),
         services,
         root: None,
         items: Vec::new(),
+        all_media_indices: std::sync::Arc::new(Vec::new()),
+        media_indexed_item_count: 0,
         query: String::new(),
         group: None,
         selected: None,

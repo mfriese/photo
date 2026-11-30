@@ -5,17 +5,28 @@ pub fn publish_comment(
     target: &PhotoTarget,
     take: &CapturedTake,
 ) -> Result<Comment, String> {
+    publish_comment_with_progress(store, target, take, &|_| {})
+}
+
+pub fn publish_comment_with_progress(
+    store: &dyn CommentMediaStore,
+    target: &PhotoTarget,
+    take: &CapturedTake,
+    progress: &dyn Fn(SaveProgress),
+) -> Result<Comment, String> {
     let recorded = crate::domain::comments::RecordedAt::parse(&take.recorded_at)?;
     // Validate all reference values before any adapter operation; read metadata only
     // after the adapter has checked regular files and containment.
     comment_candidate(target, take, &recorded, 0)?;
+    progress(SaveProgress::Validating);
     store.validate(target, take)?;
     for suffix in 0..10000 {
         let (path, comment) = comment_candidate(target, take, &recorded, suffix)?;
+        progress(SaveProgress::SelectingDestination);
         if store.exists(&path)? {
             continue;
         }
-        store.copy_verified(&take.path, &path)?;
+        store.copy_verified_with_progress(&take.path, &path, progress)?;
         return Ok(comment);
     }
     Err("Zu viele gleichzeitige Aufnahmen mit demselben Zeitstempel".into())

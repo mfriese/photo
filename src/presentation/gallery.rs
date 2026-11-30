@@ -113,7 +113,12 @@ impl super::Suite {
             media,
         );
         if self.known_media.insert(media.path().to_owned()) {
+            let index = self.items.len();
+            if !media.is_audio() {
+                std::sync::Arc::make_mut(&mut self.all_media_indices).push(index);
+            }
             self.items.push(media);
+            self.media_indexed_item_count = self.items.len();
         }
     }
     pub(super) fn apply_trash_outcome(
@@ -142,6 +147,7 @@ impl super::Suite {
         if removal.removed.is_empty() {
             return;
         }
+        self.rebuild_media_indices();
         self.media_counts = Default::default();
         if self.selected.is_none() {
             self.storyboard.clear();

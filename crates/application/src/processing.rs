@@ -12,15 +12,46 @@ pub struct Inventory {
     pub photos: Vec<LibraryFile>,
     pub transcriptions: Vec<Candidate>,
 }
+#[derive(Clone, Default, Debug)]
+pub struct InventoryProgress {
+    pub checked: usize,
+    pub total: usize,
+    pub current: Option<std::path::PathBuf>,
+}
 /// Never silently omit an invalid library member or write a comment transcript to its audio YAML.
 pub fn inventory(
     root: &Path,
     items: &[Media],
     comments: &CommentCatalog,
 ) -> Result<Inventory, String> {
+    inventory_reporting(
+        root,
+        items,
+        comments,
+        &std::sync::atomic::AtomicBool::new(false),
+        |_| {},
+    )
+}
+pub fn inventory_reporting(
+    root: &Path,
+    items: &[Media],
+    comments: &CommentCatalog,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: impl Fn(InventoryProgress),
+) -> Result<Inventory, String> {
     let mut photos = Vec::new();
     let mut transcriptions = Vec::new();
-    for media in items {
+    for (index, media) in items.iter().enumerate() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Bestandsabgleich abgebrochen".into());
+        }
+        if index % 128 == 0 {
+            progress(InventoryProgress {
+                checked: index,
+                total: items.len(),
+                current: Some(media.path().to_owned()),
+            });
+        }
         let relative = media
             .path()
             .strip_prefix(root)
@@ -42,6 +73,14 @@ pub fn inventory(
     photos.dedup();
     transcriptions.sort_by(|a, b| a.source.cmp(&b.source));
     transcriptions.dedup_by(|a, b| a.source == b.source);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Bestandsabgleich abgebrochen".into());
+    }
+    progress(InventoryProgress {
+        checked: items.len(),
+        total: items.len(),
+        current: None,
+    });
     Ok(Inventory {
         photos,
         transcriptions,
@@ -94,6 +133,10 @@ pub fn advance_with_audio(
 ) {
     let running = queue.mode_loaded() && queue.mode() == Mode::Running;
     let base = readiness.library_open
+        // Collection inventory publication replaces the complete path snapshot in SQLite.
+        // Keep all audio maintenance writes behind that transaction to avoid SQLITE_BUSY
+        // and to ensure the audio projection reflects the same confirmed file inventory.
+        && readiness.inventory_complete
         && !readiness.index_maintenance
         && readiness.comments_ready
         && !readiness.metadata_pending
@@ -145,6 +188,7 @@ pub fn steps(
     gps: &geo_sweep::Session,
     queue: &QueueSession,
     models: &ModelSession,
+    inventory: Option<&inventory_sync::Revision>,
 ) -> Vec<StepStatus> {
     use crate::audio_library::Stage;
     use StepState::*;
@@ -246,7 +290,11 @@ pub fn steps(
     });
     rows.push(StepStatus {
         step: Step::Planning,
-        state: if queue.planned() {
+        state: if inventory.is_some_and(|sync| sync.error().is_some()) {
+            Error
+        } else if inventory.is_some_and(|sync| sync.busy()) {
+            Active
+        } else if queue.planned() {
             Complete
         } else if !queue.error().is_empty() {
             Error
@@ -255,10 +303,14 @@ pub fn steps(
         } else {
             waiting
         },
-        checked: 0,
-        total: 0,
-        info: "Dateistände und vorhandene Transkripte abgleichen".into(),
-        current: None,
+        checked: inventory.map_or(0, |sync| sync.progress().checked),
+        total: inventory.map_or(0, |sync| sync.progress().total),
+        info: if inventory.is_some_and(|sync| sync.busy()) {
+            "Audio- und Videodateien für die Queue vorbereiten".into()
+        } else {
+            "Dateistände und vorhandene Transkripte abgleichen".into()
+        },
+        current: inventory.and_then(|sync| sync.progress().current.clone()),
     });
     rows.push(StepStatus {
         step: Step::Transcription,
@@ -321,6 +373,7 @@ impl Repeats {
                 || audio.busy()
                 || models.busy()
                 || !readiness.library_open
+                || !readiness.inventory_complete
                 || readiness.index_maintenance
                 || readiness.metadata_pending
                 || readiness.comments_pending

@@ -8,9 +8,14 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 /// Bounded telemetry window: 30 envelope measurements/sec over approximately 32 sec.
 pub const CAPTURE_WAVE_SAMPLES: usize = 960;
+/// Maximum time to wait for a recorder state change after a save request.
+pub const CAPTURE_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Audio replacement may take longer; fail only when export progress stops advancing.
+pub const CAPTURE_CONVERSION_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug)]
 pub struct InputDevice {
     pub id: String,
@@ -25,6 +30,7 @@ pub enum CapturePhase {
     Recording,
     Paused,
     Finishing,
+    Converting,
     Ready,
     Error,
 }
@@ -47,6 +53,7 @@ pub struct CaptureSnapshot {
     pub wave: Vec<f32>,
     pub playing: bool,
     pub message: String,
+    pub progress: Option<f32>,
     pub take: Option<CapturedTake>,
     pub id: String,
 }
@@ -133,11 +140,49 @@ pub trait CommentMediaStore: Send + Sync + 'static {
     fn exists(&self, path: &Path) -> Result<bool, String>;
     /// Exclusive, byte-verified publication; must never overwrite an existing file.
     fn copy_verified(&self, source: &Path, target: &Path) -> Result<(), String>;
+    /// Progress-aware publication. Adapters should report copy, verification, and publish stages.
+    fn copy_verified_with_progress(
+        &self,
+        source: &Path,
+        target: &Path,
+        progress: &dyn Fn(SaveProgress),
+    ) -> Result<(), String> {
+        progress(SaveProgress::Copying { done: 0, total: 0 });
+        self.copy_verified(source, target)?;
+        progress(SaveProgress::Published);
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveProgress {
+    Validating,
+    SelectingDestination,
+    Copying { done: u64, total: u64 },
+    VerifyingCopy,
+    Publishing,
+    Published,
+    SavingReference,
+}
+impl SaveProgress {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Validating => "Aufnahme und Foto werden geprüft …".into(),
+            Self::SelectingDestination => "Ziel für die Audiodatei wird vorbereitet …".into(),
+            Self::Copying { done, total } if *total > 0 => {
+                format!("Audiodatei wird kopiert: {done} / {total} Bytes …")
+            }
+            Self::Copying { .. } => "Audiodatei wird kopiert …".into(),
+            Self::VerifyingCopy => "Kopie wird geprüft …".into(),
+            Self::Publishing => "Audiodatei wird veröffentlicht …".into(),
+            Self::Published => "Audiodatei bereit; Fotozuordnung wird gespeichert …".into(),
+            Self::SavingReference => "Fotozuordnung und Index werden gespeichert …".into(),
+        }
+    }
 }
 mod index;
 pub use index::{commit as commit_comment, load as load_catalog, rebuild as rebuild_catalog};
 mod publication;
-pub use publication::publish_comment;
+pub use publication::{publish_comment, publish_comment_with_progress};
 
 enum Outcome {
     Rebuilt {
@@ -185,6 +230,8 @@ pub struct CommentSession {
     generation: u64,
     load_cancel: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<mpsc::Receiver<Outcome>>,
+    save_progress: Option<SaveProgress>,
+    save_progress_worker: Option<mpsc::Receiver<SaveProgress>>,
     refresh_pending: bool,
     rebuilding: bool,
     rebuild_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -209,6 +256,9 @@ pub struct CommentSession {
     reported_catalog: CommentCatalog,
     affected: BTreeSet<LibraryFile>,
     save_intent: Option<SaveIntent>,
+    save_wait_started_at: Option<Instant>,
+    finish_command_sent: bool,
+    conversion_progress: Option<(u8, Instant)>,
     next_photo: Option<PhotoTarget>,
 }
 impl CommentSession {
@@ -229,6 +279,8 @@ impl CommentSession {
             generation: 0,
             load_cancel: Default::default(),
             worker: None,
+            save_progress: None,
+            save_progress_worker: None,
             refresh_pending: false,
             rebuilding: false,
             rebuild_cancel: Default::default(),
@@ -253,6 +305,9 @@ impl CommentSession {
             reported_catalog: CommentCatalog::default(),
             affected: BTreeSet::new(),
             save_intent: None,
+            save_wait_started_at: None,
+            finish_command_sent: false,
+            conversion_progress: None,
             next_photo: None,
         }
     }
@@ -282,6 +337,9 @@ impl CommentSession {
     }
     pub fn message(&self) -> &str {
         &self.message
+    }
+    pub fn save_progress(&self) -> Option<&SaveProgress> {
+        self.save_progress.as_ref()
     }
     pub fn report_error(&mut self, error: String) {
         self.error = error;
@@ -710,6 +768,10 @@ impl CommentSession {
         self.capture_owned = false;
         self.next_photo = None;
         self.save_intent = None;
+        self.save_wait_started_at = None;
+        self.finish_command_sent = false;
+        self.conversion_progress = None;
+        self.save_progress = None;
         self.pending_start = false;
         self.open = false;
         self.target = None;
@@ -734,19 +796,35 @@ impl CommentSession {
         if self.snapshot.edit_failed {
             return Err("Der neue Abschnitt wurde nicht übernommen. Erneut aufnehmen oder mit Stop den bisherigen Stand bestätigen.".into());
         }
+        self.error.clear();
+        self.message.clear();
+        self.save_progress = None;
         match self.snapshot.phase {
             CapturePhase::Ready => self.save(),
             CapturePhase::Preparing => {
                 self.save_intent = Some(SaveIntent::Finish);
+                self.save_wait_started_at = Some(Instant::now());
+                self.finish_command_sent = false;
+                self.message = "Warte auf den Start der Aufnahme, um sie zu beenden …".into();
                 Ok(())
             }
             CapturePhase::Recording | CapturePhase::Paused => {
                 self.recorder.command(CaptureCommand::Finish)?;
                 self.save_intent = Some(SaveIntent::Ready);
+                self.save_wait_started_at = Some(Instant::now());
+                self.finish_command_sent = true;
+                self.message = "Aufnahme wird beendet …".into();
                 Ok(())
             }
-            CapturePhase::Finishing => {
+            CapturePhase::Finishing | CapturePhase::Converting => {
                 self.save_intent = Some(SaveIntent::Ready);
+                self.save_wait_started_at = Some(Instant::now());
+                self.finish_command_sent = false;
+                self.message = if self.snapshot.phase == CapturePhase::Converting {
+                    "Audiospur wird zusammengeführt …".into()
+                } else {
+                    "Aufnahme wird beendet …".into()
+                };
                 Ok(())
             }
             _ => Err("Aufnahme kann noch nicht gespeichert werden".into()),
@@ -765,6 +843,7 @@ impl CommentSession {
         if !self.capture_owned || self.saved || self.snapshot.phase != CapturePhase::Ready {
             return Err("Keine fertige neue Aufnahme".into());
         }
+        self.save_wait_started_at = None;
         if self.snapshot.playing {
             self.command(CaptureCommand::Preview);
         }
@@ -776,16 +855,22 @@ impl CommentSession {
         let mut catalog = self.catalog.clone();
         let mut revision = self.revision.clone();
         let (tx, rx) = mpsc::sync_channel(1);
+        let (progress_tx, progress_rx) = mpsc::sync_channel(8);
         self.worker = Some(rx);
+        self.save_progress_worker = Some(progress_rx);
         self.saving = true;
+        self.save_progress = Some(SaveProgress::Validating);
         self.error.clear();
-        self.message = "Aufnahme prüfen, kopieren und zuordnen …".into();
+        self.message = SaveProgress::Validating.label();
         std::thread::spawn(move || {
             // Keep native staging alive even if the owning window is unexpectedly dropped.
             let _capture_lifetime = capture_lifetime;
+            let report = |progress| {
+                let _ = progress_tx.try_send(progress);
+            };
             let published = match existing {
                 Some(comment) => Ok(comment),
-                None => publish_comment(media.as_ref(), &target, &take),
+                None => publish_comment_with_progress(media.as_ref(), &target, &take, &report),
             };
             let outcome = match published {
                 Err(error) => Outcome::Saved {
@@ -804,6 +889,7 @@ impl CommentSession {
                             revision = current.revision;
                         }
                         catalog.insert(comment.clone())?;
+                        report(SaveProgress::SavingReference);
                         index::commit(
                             repository.as_ref(),
                             &target.root,
@@ -833,42 +919,109 @@ impl CommentSession {
                 self.snapshot = snapshot;
             }
         }
+        let now = Instant::now();
+        if self.snapshot.phase == CapturePhase::Converting {
+            let progress = (self.snapshot.progress.unwrap_or(0.).clamp(0., 1.) * 100.) as u8;
+            match self.conversion_progress {
+                Some((previous, _)) if progress > previous => {
+                    self.conversion_progress = Some((progress, now));
+                }
+                None => self.conversion_progress = Some((progress, now)),
+                _ => {}
+            }
+            self.message = format!("Audiospur wird zusammengeführt … {progress}%");
+        } else {
+            self.conversion_progress = None;
+        }
         if self.save_intent.is_some() && self.snapshot.edit_failed {
             self.save_intent = None;
+            self.save_wait_started_at = None;
+            self.finish_command_sent = false;
             self.error = self.snapshot.message.clone();
         }
         if let Some(intent) = self.save_intent {
             match (intent, self.snapshot.phase) {
                 (SaveIntent::Finish, CapturePhase::Recording | CapturePhase::Paused) => {
                     match self.recorder.command(CaptureCommand::Finish) {
-                        Ok(()) => self.save_intent = Some(SaveIntent::Ready),
+                        Ok(()) => {
+                            self.save_intent = Some(SaveIntent::Ready);
+                            self.save_wait_started_at = Some(now);
+                            self.finish_command_sent = true;
+                            self.message = "Aufnahme wird beendet …".into();
+                        }
                         Err(error) => {
                             self.error = error;
                             self.save_intent = None;
+                            self.save_wait_started_at = None;
+                            self.finish_command_sent = false;
                         }
                     }
                 }
-                (SaveIntent::Ready, CapturePhase::Paused) => {
-                    if let Err(error) = self.recorder.command(CaptureCommand::Finish) {
-                        self.error = error;
-                        self.save_intent = None;
+                (SaveIntent::Ready, CapturePhase::Paused) if !self.finish_command_sent => {
+                    match self.recorder.command(CaptureCommand::Finish) {
+                        Ok(()) => {
+                            self.save_wait_started_at = Some(now);
+                            self.finish_command_sent = true;
+                            self.message = "Aufnahme wird beendet …".into();
+                        }
+                        Err(error) => {
+                            self.error = error;
+                            self.save_intent = None;
+                            self.save_wait_started_at = None;
+                            self.finish_command_sent = false;
+                        }
                     }
                 }
                 (_, CapturePhase::Ready) => {
                     self.save_intent = None;
+                    self.save_wait_started_at = None;
+                    self.finish_command_sent = false;
                     if let Err(error) = self.save() {
                         self.error = error;
                     }
                 }
                 (_, CapturePhase::Error) => {
                     self.save_intent = None;
+                    self.save_wait_started_at = None;
+                    self.finish_command_sent = false;
                     self.error = if self.snapshot.message.is_empty() {
                         "Aufnahme konnte nicht abgeschlossen werden".into()
                     } else {
                         self.snapshot.message.clone()
                     };
                 }
+                (_, CapturePhase::Converting) if self.save_wait_started_at.is_none() => {
+                    self.save_wait_started_at = Some(now);
+                }
                 _ => {}
+            }
+        }
+        if self.save_intent.is_some() {
+            let timed_out = if self.snapshot.phase == CapturePhase::Converting {
+                self.conversion_progress.is_some_and(|(_, last)| {
+                    now.duration_since(last) >= CAPTURE_CONVERSION_STALL_TIMEOUT
+                })
+            } else {
+                self.save_wait_started_at
+                    .is_some_and(|started| now.duration_since(started) >= CAPTURE_STATUS_TIMEOUT)
+            };
+            if timed_out {
+                let message = if self.snapshot.phase == CapturePhase::Converting {
+                    "Die Audiozusammenführung meldet seit zwei Minuten keinen Fortschritt. Die Aufnahme bleibt erhalten. Du kannst weiter warten, erneut speichern oder verwerfen."
+                } else {
+                    "Der Audiorecorder hat den angeforderten Status nicht innerhalb von 30 Sekunden bestätigt. Die Aufnahme bleibt erhalten. Du kannst erneut speichern oder verwerfen."
+                };
+                self.save_intent = None;
+                self.save_wait_started_at = None;
+                self.finish_command_sent = false;
+                self.error = message.into();
+                self.message.clear();
+            }
+        }
+        if let Some(progress) = &self.save_progress_worker {
+            for event in progress.try_iter().take(16) {
+                self.message = event.label();
+                self.save_progress = Some(event);
             }
         }
         if let Some(worker) = &self.device_worker {
@@ -942,6 +1095,8 @@ impl CommentSession {
                         Outcome::Loaded { .. } => {}
                         Outcome::Saved { published, result } => {
                             self.saving = false;
+                            self.save_progress_worker = None;
+                            self.save_progress = None;
                             self.published = published.map(|comment| *comment);
                             match result {
                                 Ok(stored) => {
@@ -976,6 +1131,8 @@ impl CommentSession {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.worker = None;
+                    self.save_progress_worker = None;
+                    self.save_progress = None;
                     self.refresh_pending = false;
                     self.saving = false;
                     self.rebuilding = false;
@@ -1593,6 +1750,70 @@ mod tests {
         wait(&mut session);
         assert!(!session.has_unsaved());
         assert_eq!(fake.copies.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn save_status_timeout_releases_confirmation_and_preserves_the_take() {
+        let fake = Arc::new(Fake::default());
+        let (mut session, _, _) = recording_session(&fake);
+        session.request_save().unwrap();
+        assert!(session.is_save_pending());
+        *fake.snapshot.lock().unwrap() = CaptureSnapshot {
+            phase: CapturePhase::Finishing,
+            id: "new".into(),
+            seconds: 2.,
+            ..Default::default()
+        };
+        session.save_wait_started_at =
+            Some(Instant::now() - CAPTURE_STATUS_TIMEOUT - Duration::from_secs(1));
+
+        session.poll();
+
+        assert!(!session.is_save_pending());
+        assert!(session.has_unsaved());
+        assert!(session.error().contains("30 Sekunden"));
+        assert!(session.is_open());
+    }
+    #[test]
+    fn conversion_timeout_requires_stalled_progress_and_preserves_the_take() {
+        let fake = Arc::new(Fake::default());
+        let (mut session, _, _) = recording_session(&fake);
+        *fake.snapshot.lock().unwrap() = CaptureSnapshot {
+            phase: CapturePhase::Converting,
+            id: "new".into(),
+            seconds: 2.,
+            progress: Some(0.42),
+            ..Default::default()
+        };
+        session.poll();
+        session.request_save().unwrap();
+        session.conversion_progress = Some((42, Instant::now() - CAPTURE_CONVERSION_STALL_TIMEOUT));
+
+        session.poll();
+
+        assert!(!session.is_save_pending());
+        assert!(session.has_unsaved());
+        assert!(session.error().contains("seit zwei Minuten"));
+    }
+    #[test]
+    fn conversion_progress_resets_stall_timeout_and_is_reported() {
+        let fake = Arc::new(Fake::default());
+        let (mut session, _, _) = recording_session(&fake);
+        *fake.snapshot.lock().unwrap() = CaptureSnapshot {
+            phase: CapturePhase::Converting,
+            id: "new".into(),
+            seconds: 2.,
+            progress: Some(0.42),
+            ..Default::default()
+        };
+        session.poll();
+        session.request_save().unwrap();
+        session.conversion_progress = Some((41, Instant::now() - CAPTURE_CONVERSION_STALL_TIMEOUT));
+
+        session.poll();
+
+        assert!(session.is_save_pending());
+        assert!(session.error().is_empty());
+        assert!(session.message().contains("42%"));
     }
     #[test]
     fn seek_and_preview_are_only_allowed_on_valid_paused_positions() {

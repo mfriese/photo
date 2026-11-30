@@ -36,7 +36,10 @@ impl Suite {
             && self.comments.is_loaded()
             && !busy
             && !foreign_take
-            && !matches!(phase, CapturePhase::Preparing | CapturePhase::Finishing);
+            && !matches!(
+                phase,
+                CapturePhase::Preparing | CapturePhase::Finishing | CapturePhase::Converting
+            );
         let seekable = owns && matches!(phase, CapturePhase::Paused | CapturePhase::Ready) && !busy;
         let idle = !self.comments.has_unsaved() && !busy;
         let width = ui.available_width();
@@ -410,5 +413,58 @@ mod tests {
         assert_eq!(suite.comments.catalog().for_photo(&old).len(), 1);
         assert!(suite.comments.has_unsaved());
         assert!(suite.comment_view.inline);
+    }
+    #[test]
+    fn navigation_requested_during_capture_preparation_resumes_after_discard() {
+        let mut suite = super::super::layout_tests::test_suite();
+        let recorder = Arc::new(Recorder::default());
+        suite.root = Some("/Fotos".into());
+        suite.organization.open("/Fotos".into()).unwrap();
+        suite.items = ["a.jpg", "b.jpg"]
+            .into_iter()
+            .map(|name| {
+                crate::domain::Media::from_path(
+                    std::path::Path::new("/Fotos/2008/09").join(name),
+                    "2008/09".into(),
+                )
+                .unwrap()
+            })
+            .collect();
+        suite.comments = CommentSession::new(
+            suite.services.comments.clone(),
+            recorder.clone(),
+            recorder.clone(),
+        );
+        suite.comments.load("/Fotos".into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !suite.comments.is_loaded() {
+            suite.comments.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let target = PhotoTarget {
+            root: "/Fotos".into(),
+            file: suite.organization.file(suite.items[0].path()).unwrap(),
+        };
+        suite
+            .comments
+            .toggle_photo_recording(target, suite.services.audio_player.as_ref())
+            .unwrap();
+        suite.comments.poll();
+        recorder.snapshot.lock().unwrap().phase = CapturePhase::Preparing;
+        suite.comments.poll();
+        suite.comment_view.inline = true;
+        suite.selected = Some(0);
+
+        suite.navigate_viewer(1);
+
+        assert_eq!(suite.selected, Some(0));
+        assert_eq!(
+            suite.comment_view.pending_navigation.as_deref(),
+            Some(suite.items[1].path())
+        );
+        suite.finish_comment_close(&egui::Context::default());
+        assert_eq!(suite.selected, Some(1));
+        assert!(suite.comment_view.pending_navigation.is_none());
     }
 }

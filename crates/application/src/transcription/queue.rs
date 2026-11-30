@@ -862,7 +862,7 @@ impl QueueSession {
         if self.closed || self.active.is_some() || !self.error.is_empty() {
             return;
         }
-        let Some(catalog) = self.catalog.clone() else {
+        let Some(root) = self.catalog.as_ref().map(|catalog| catalog.root.clone()) else {
             return;
         };
         let (tx, receiver) = mpsc::sync_channel(8);
@@ -882,7 +882,7 @@ impl QueueSession {
                 findings: Default::default(),
             });
             let worker = std::thread::spawn(move || {
-                let _ = tx.send(Event::ModeSaved(store.save_mode(&catalog.root, mode)));
+                let _ = tx.send(Event::ModeSaved(store.save_mode(&root, mode)));
             });
             self.active.as_mut().unwrap().worker = Some(worker);
             return;
@@ -897,7 +897,7 @@ impl QueueSession {
                 findings: Default::default(),
             });
             let worker = std::thread::spawn(move || {
-                let _ = tx.send(Event::Mode(store.load_mode(&catalog.root)));
+                let _ = tx.send(Event::Mode(store.load_mode(&root)));
             });
             self.active.as_mut().unwrap().worker = Some(worker);
             return;
@@ -909,6 +909,9 @@ impl QueueSession {
             if self.mode() != Mode::Running && self.journal.is_none() {
                 return;
             }
+            let Some(catalog) = self.catalog.clone() else {
+                return;
+            };
             self.reconcile = false;
             if self.mode() != Mode::Running || self.hold {
                 self.awake = None;
@@ -934,10 +937,21 @@ impl QueueSession {
             self.active.as_mut().unwrap().worker = Some(worker);
             return;
         }
-        let Some(mut journal) = self.journal.clone() else {
+        if self.mode() != Mode::Running || self.hold {
+            return;
+        }
+        let Some(model) = self.model.clone() else {
             return;
         };
-        if journal.mode != self.mode() || self.controls_dirty {
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.mode != self.mode())
+            || self.controls_dirty
+        {
+            let Some(mut journal) = self.journal.clone() else {
+                return;
+            };
             self.controls_dirty = false;
             journal.mode = self.mode();
             self.active = Some(Active {
@@ -949,17 +963,13 @@ impl QueueSession {
                 findings: Default::default(),
             });
             let worker = std::thread::spawn(move || {
-                let result =
-                    persist(store.as_ref(), &catalog.root, &mut journal).map(|()| (journal, None));
+                let result = persist(store.as_ref(), &root, &mut journal).map(|()| (journal, None));
                 let _ = tx.send(Event::Done(result));
             });
             self.active.as_mut().unwrap().worker = Some(worker);
             return;
         }
-        if self.mode() != Mode::Running || self.hold {
-            return;
-        }
-        let Some(model) = self.model.clone() else {
+        let Some(journal) = self.journal.as_ref() else {
             return;
         };
         let Some(key) = journal.jobs.iter().find_map(|(key, j)| {
@@ -969,6 +979,9 @@ impl QueueSession {
                 None
             }
         }) else {
+            return;
+        };
+        let Some(journal) = self.journal.clone() else {
             return;
         };
         if self.awake.is_none() {
@@ -1025,7 +1038,7 @@ impl QueueSession {
                 &key,
                 RunContext {
                     force,
-                    root: &catalog.root,
+                    root: &root,
                     model: &model,
                     cancel: &stop,
                     mode: &mode,
@@ -1753,6 +1766,149 @@ mod tests {
         assert!(released.elapsed() >= std::time::Duration::from_secs(2));
         assert!(gps.complete());
         assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn audio_maintenance_waits_for_complete_collection_inventory() {
+        use crate::audio_library::{Progress, Repository, Session, Snapshot, Stage};
+        struct Audio {
+            stages: Mutex<Vec<Stage>>,
+        }
+        impl Repository for Audio {
+            fn read(&self, _: &Path) -> Result<Snapshot, String> {
+                Ok(Snapshot::default())
+            }
+            fn run(
+                &self,
+                _: &Path,
+                stage: Stage,
+                _: &AtomicBool,
+                _: &dyn Fn(Progress),
+            ) -> Result<(), String> {
+                self.stages.lock().unwrap().push(stage);
+                Ok(())
+            }
+        }
+
+        let (mut queue, _, _, _) = setup();
+        queue.sync(Path::new("/library"), vec![candidate("a.wav")], true);
+        queue.set_model(Some(choice()));
+        let gps_source = Arc::new(GpsSource {
+            blocked: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        });
+        let mut gps = crate::geo_sweep::Session::new(gps_source, Arc::default());
+        let repository = Arc::new(Audio {
+            stages: Mutex::new(Vec::new()),
+        });
+        let mut audio = Session::new(Some(repository.clone()));
+        audio.open(Path::new("/library"));
+        let incomplete = crate::processing::Readiness {
+            inventory_complete: false,
+            ..ready()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !audio.loaded() {
+            crate::processing::advance_with_audio(
+                &mut audio, &mut gps, &mut queue, incomplete, false,
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio snapshot load stalled"
+            );
+            std::thread::yield_now();
+        }
+        for _ in 0..8 {
+            crate::processing::advance_with_audio(
+                &mut audio, &mut gps, &mut queue, incomplete, false,
+            );
+            std::thread::yield_now();
+        }
+        assert!(repository.stages.lock().unwrap().is_empty());
+
+        while repository.stages.lock().unwrap().is_empty() {
+            crate::processing::advance_with_audio(&mut audio, &mut gps, &mut queue, ready(), false);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio maintenance did not start"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(repository.stages.lock().unwrap()[0], Stage::Inventory);
+    }
+
+    #[test]
+    fn inventory_sync_prepares_the_full_catalog_in_a_background_worker() {
+        let root = Path::new("/library");
+        let photo =
+            crate::domain::Media::from_path(root.join("2024/01/photo.jpg"), "2024/01".into())
+                .unwrap();
+        let audio = crate::domain::Media::from_path(
+            root.join("2024/audio/diary/recording.wav"),
+            "2024/audio/diary".into(),
+        )
+        .unwrap();
+        let video =
+            crate::domain::Media::from_path(root.join("2024/01/clip.mp4"), "2024/01".into())
+                .unwrap();
+        let comments = crate::domain::comments::CommentCatalog::default();
+        let (mut queue, _, _, _) = setup();
+        let mut audio_session = crate::audio_library::Session::new(None);
+        let gps_source = Arc::new(GpsSource {
+            blocked: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        });
+        let mut gps = crate::geo_sweep::Session::new(gps_source, Arc::default());
+        let mut previous = None;
+
+        crate::processing::inventory_sync::InventorySync {
+            previous: &mut previous,
+            audio: &mut audio_session,
+            geo: &mut gps,
+            queue: &mut queue,
+        }
+        .sync(root, std::slice::from_ref(&photo), &comments, false)
+        .unwrap();
+        let partial = [photo.clone(), audio.clone(), video.clone()];
+        crate::processing::inventory_sync::InventorySync {
+            previous: &mut previous,
+            audio: &mut audio_session,
+            geo: &mut gps,
+            queue: &mut queue,
+        }
+        .sync(root, &partial, &comments, false)
+        .unwrap();
+        assert!(previous.as_ref().unwrap().busy());
+        let catalog = queue.catalog.as_ref().unwrap();
+        assert!(catalog.sources.is_empty());
+        assert!(!catalog.complete);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let ready = crate::processing::inventory_sync::InventorySync {
+                previous: &mut previous,
+                audio: &mut audio_session,
+                geo: &mut gps,
+                queue: &mut queue,
+            }
+            .sync(root, &partial, &comments, true)
+            .unwrap();
+            if ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background inventory preparation stalled"
+            );
+            std::thread::yield_now();
+        }
+        let catalog = queue.catalog.as_ref().unwrap();
+        assert!(catalog.complete);
+        assert_eq!(catalog.sources.len(), 2);
+        let progress = previous.as_ref().unwrap().progress();
+        assert_eq!(progress.checked, partial.len());
+        assert_eq!(progress.total, partial.len());
+        assert!(progress.current.is_none());
     }
 
     #[test]

@@ -286,6 +286,8 @@ pub(super) fn test_suite() -> Suite {
         editor: Default::default(),
         root: None,
         items: vec![],
+        all_media_indices: Arc::new(Vec::new()),
+        media_indexed_item_count: 0,
         query: String::new(),
         group: None,
         size: 2,
@@ -297,6 +299,8 @@ pub(super) fn test_suite() -> Suite {
         videos_only: true,
         square_previews: true,
         show_library: true,
+        diagnostics_last_heartbeat: std::time::Instant::now(),
+        diagnostics_processing_state: String::new(),
     }
 }
 #[test]

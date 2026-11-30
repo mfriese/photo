@@ -8,6 +8,10 @@ use photosuite_application::transcription::queue::{Indicator, Mode, Phase};
 impl Suite {
     pub(super) fn poll_transcription_queue(&mut self, ctx: &egui::Context) {
         use photosuite_application::processing::maintenance::{Input, Maintenance};
+        let tick_started = std::time::Instant::now();
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.transcription_maintenance.advance");
+        }
         let update = Maintenance {
             audio: &mut self.audio_library,
             geo: &mut self.geo_sweep,
@@ -29,6 +33,55 @@ impl Suite {
             &mut self.transcription_seen,
             &mut self.audio_library_revision,
         );
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.transcription_maintenance.report");
+        }
+        if let Some(root) = self.root.as_deref() {
+            let audio_progress = self.audio_library.progress();
+            let inventory_progress = self
+                .transcription_seen
+                .as_ref()
+                .map(|inventory| inventory.progress());
+            let state = format!(
+                "audio_stage={} audio_busy={} audio_progress={}/{} inventory_busy={} inventory_progress={}/{} gps_busy={} gps_progress={}/{} queue_busy={} queue_planning={} queue_held={} queue_mode={:?} pending={}",
+                self.audio_library
+                    .stage()
+                    .map_or("none", |stage| stage.label()),
+                self.audio_library.busy(),
+                audio_progress.checked,
+                audio_progress.total,
+                self.transcription_seen
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.busy()),
+                inventory_progress.map_or(0, |progress| progress.checked),
+                inventory_progress.map_or(0, |progress| progress.total),
+                self.geo_sweep.busy(),
+                self.geo_sweep.progress().checked,
+                self.geo_sweep.progress().total,
+                self.transcription_queue.busy(),
+                self.transcription_queue.planning(),
+                self.transcription_queue.held(),
+                self.transcription_queue.mode(),
+                update.pending,
+            );
+            if self.diagnostics_processing_state != state {
+                crate::diagnostics::event(root, format!("processing.transition {state}"));
+                self.diagnostics_processing_state = state;
+            }
+            if let Some(error) = &update.error {
+                crate::diagnostics::event(root, "processing.error reported=true");
+                let _ = error;
+            }
+        }
+        let tick_ms = tick_started.elapsed().as_millis();
+        if tick_ms >= 50
+            && let Some(root) = self.root.as_deref()
+        {
+            crate::diagnostics::event(
+                root,
+                format!("ui.processing_tick.slow elapsed_ms={tick_ms}"),
+            );
+        }
         if update.audio_changed {
             self.audio_header.draft = Default::default();
         }
@@ -50,11 +103,17 @@ impl Suite {
         let model_busy = self.transcription.busy() && self.transcription_queue.waiting_for_model();
         let references_busy = self.comments.is_loading();
         let references_wait = self.root.is_some() && !self.comments.is_loaded();
-        let state = if self.processing_repeats.pending()
+        let inventory_busy = self
+            .transcription_seen
+            .as_ref()
+            .is_some_and(|inventory| inventory.busy());
+        let state = if self.collection.is_loading()
+            || self.processing_repeats.pending()
             || model_busy
             || references_busy
             || self.geo_sweep.busy()
             || self.audio_library.busy()
+            || inventory_busy
         {
             Indicator::Busy
         } else if references_wait
@@ -111,8 +170,14 @@ impl Suite {
         crate::options_ui::spacing(ui);
         crate::theme::section_heading(ui, "Verarbeitung");
         let (_done, total, failed) = self.transcription_queue.counts();
+        let inventory_busy = self
+            .transcription_seen
+            .as_ref()
+            .is_some_and(|inventory| inventory.busy());
         let status = if self.root.is_none() {
             "Zum Starten eine Bibliothek öffnen"
+        } else if self.collection.is_loading() {
+            "Bibliotheksbestand wird im Hintergrund eingelesen"
         } else if self.transcription_queue.mode() == Mode::Paused {
             "Verarbeitung pausiert"
         } else if self.transcription_queue.mode() == Mode::Stopped {
@@ -132,12 +197,20 @@ impl Suite {
             "Whisper-Modell konnte nicht geprüft werden"
         } else if !self.audio_library.error().is_empty() {
             "Audioprüfung benötigt Aufmerksamkeit"
+        } else if self
+            .transcription_seen
+            .as_ref()
+            .is_some_and(|inventory| inventory.error().is_some())
+        {
+            "Queue-Vorbereitung benötigt Aufmerksamkeit"
         } else if !self.audio_library.loaded() {
             "Gespeicherte Audioübersicht wird geladen"
         } else if !self.audio_library.complete() {
             self.audio_library
                 .stage()
                 .map_or("Audioübersicht wird vorbereitet", |s| s.label())
+        } else if inventory_busy {
+            "Audio- und Videodateien für die Queue werden vorbereitet"
         } else if self.geo_sweep.busy() {
             "GPS und Ortszuordnungen werden geprüft"
         } else if !self.transcription_complete && !self.collection.is_loading() {
@@ -179,16 +252,23 @@ impl Suite {
         };
         ui.add_space(4.);
         let busy = self.audio_library.busy()
+            || inventory_busy
             || self.geo_sweep.busy()
+            || self.collection.is_loading()
             || self.transcription_queue.busy()
             || model_busy
             || references_busy;
         let paused = self.transcription_queue.mode() != Mode::Running
             || (self.transcription_queue.held()
                 && !self.geo_sweep.busy()
-                && !self.audio_library.busy())
+                && !self.audio_library.busy()
+                && !inventory_busy)
             || references_wait;
         let attention = !self.audio_library.error().is_empty()
+            || self
+                .transcription_seen
+                .as_ref()
+                .is_some_and(|inventory| inventory.error().is_some())
             || !self.transcription_queue.error().is_empty()
             || !self.transcription.error().is_empty()
             || !self.geo_sweep.error().is_empty()
@@ -237,6 +317,13 @@ impl Suite {
         if !audio_warnings.is_empty() {
             errors.push(("Audiodateien", audio_warnings.as_str()));
         }
+        if let Some(error) = self
+            .transcription_seen
+            .as_ref()
+            .and_then(|inventory| inventory.error())
+        {
+            errors.push(("Queue-Vorbereitung", error));
+        }
         if let Some(warning) = &self.geo_sweep.progress().data_warning {
             errors.push(("Offline-Geodaten", warning.as_str()));
         }
@@ -277,6 +364,54 @@ impl Suite {
         });
         ui.add_space(4.);
         ui.data_mut(|d| d.insert_temp(section_id, section));
+        if self.collection.is_loading() {
+            let progress = self.collection.progress();
+            crate::theme::compact_group(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.strong(if progress.cached_snapshot {
+                        "Vorläufiger Datenbankstand wird abgeglichen"
+                    } else {
+                        "Bibliotheksbestand"
+                    });
+                    if progress.publishing_snapshot {
+                        ui.label("SQLite-Inventar wird gespeichert …");
+                    } else if let Some(year) = &progress.current_partition {
+                        ui.label(format!("Jahr {year}")).on_hover_text(format!(
+                            "{} Einträge geprüft · {} Medien geladen",
+                            progress.entries_inspected, progress.media_loaded
+                        ));
+                    } else if progress.partitions_total == 0 {
+                        ui.label("Jahresordner werden ermittelt …");
+                    } else {
+                        ui.label("Bibliotheksordner wird eingelesen …");
+                    }
+                });
+                if progress.partitions_total > 0 {
+                    let fraction =
+                        progress.partitions_completed as f32 / progress.partitions_total as f32;
+                    let label = if progress.publishing_snapshot {
+                        format!(
+                            "{} Medien · SQLite wird aktualisiert",
+                            progress.media_loaded
+                        )
+                    } else {
+                        format!(
+                            "{} / {} Jahre · {} Medien",
+                            progress.partitions_completed,
+                            progress.partitions_total,
+                            progress.media_loaded
+                        )
+                    };
+                    ui.add(egui::ProgressBar::new(fraction.clamp(0., 1.)).text(label));
+                }
+                if let Some(warning) = &progress.cache_warning {
+                    ui.colored_label(crate::theme::DANGER, "Datenbankcache nicht nutzbar");
+                    ui.add(egui::Label::new(warning).wrap());
+                }
+            });
+            ui.add_space(6.);
+        }
         match section {
             1 => {
                 crate::theme::compact_group(ui, |ui| {
@@ -318,6 +453,7 @@ impl Suite {
                     &self.geo_sweep,
                     &self.transcription_queue,
                     &self.transcription,
+                    self.transcription_seen.as_ref(),
                 );
                 let height = (ui.ctx().content_rect().height() - 288.).max(100.);
                 let scope = egui::Id::new(("queue_cards", self.root.as_ref()));
@@ -439,6 +575,10 @@ impl Suite {
             let can_retry = self.root.is_some()
                 && (!self.audio_library.error().is_empty()
                     || !self.audio_library.snapshot().warnings.is_empty()
+                    || self
+                        .transcription_seen
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.error().is_some())
                     || !self.transcription_queue.error().is_empty()
                     || !self.transcription.error().is_empty()
                     || failed > 0
@@ -458,6 +598,13 @@ impl Suite {
                     || !self.audio_library.snapshot().warnings.is_empty()
                 {
                     self.audio_library.retry();
+                }
+                if self
+                    .transcription_seen
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.error().is_some())
+                {
+                    self.transcription_seen = None;
                 }
                 processing::control(
                     Control::Retry,
@@ -726,6 +873,7 @@ mod tests {
             &suite.geo_sweep,
             &suite.transcription_queue,
             &suite.transcription,
+            suite.transcription_seen.as_ref(),
         );
         assert_eq!(rows.len(), 8);
         assert!(

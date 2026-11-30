@@ -11,6 +11,7 @@ pub(super) struct CommentView {
     confirm_quit: bool,
     allow_quit: bool,
     awaiting_save: bool,
+    pub(super) pending_navigation: Option<std::path::PathBuf>,
 }
 impl Suite {
     pub(super) fn poll_comments(&mut self, ctx: &egui::Context) {
@@ -242,7 +243,24 @@ impl Suite {
         if self.comment_view.confirm_close || self.comment_view.confirm_quit {
             egui::Modal::new(egui::Id::new("discard_photo_comment")).show(ctx, |ui| {
                 let busy = self.comments.is_saving() || self.comments.is_save_pending();
-                let action = unsaved_confirmation(ui, width, busy, self.comments.error());
+                let status = self.comments.message();
+                let progress =
+                    self.comments
+                        .save_progress()
+                        .and_then(|value| match value {
+                            photosuite_application::comments::SaveProgress::Copying {
+                                done,
+                                total,
+                            } if *total > 0 => Some(*done as f32 / *total as f32),
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            (self.comments.snapshot().phase == Phase::Converting)
+                                .then_some(self.comments.snapshot().progress)
+                                .flatten()
+                        });
+                let action =
+                    unsaved_confirmation(ui, width, busy, self.comments.error(), status, progress);
                 match action {
                     Some(ConfirmationAction::Save) => match self.comments.request_save() {
                         Ok(()) => self.comment_view.awaiting_save = true,
@@ -280,11 +298,20 @@ impl Suite {
         self.comment_view.inline = false;
         true
     }
-    fn finish_comment_close(&mut self, ctx: &egui::Context) {
+    pub(super) fn finish_comment_close(&mut self, ctx: &egui::Context) {
         self.comments.discard();
         self.comment_view.inline = false;
         self.comment_view.confirm_close = false;
         self.comment_view.awaiting_save = false;
+        if let Some(path) = self.comment_view.pending_navigation.take()
+            && let Some(index) = self
+                .items
+                .iter()
+                .position(|media| media.is_photo() && media.path() == path)
+        {
+            self.selected = Some(index);
+            self.storyboard.clear();
+        }
         if self.comment_view.confirm_quit {
             self.comment_view.allow_quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -302,16 +329,28 @@ fn unsaved_confirmation(
     width: f32,
     busy: bool,
     error: &str,
+    status: &str,
+    progress: Option<f32>,
 ) -> Option<ConfirmationAction> {
     ui.set_width(width.min(440.));
     crate::options_ui::spacing(ui);
     ui.heading("Aufnahme noch nicht gespeichert");
     ui.add_space(12.);
-    ui.label(if busy {
-        "Aufnahme wird abgeschlossen und gespeichert …"
+    if busy {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(if status.is_empty() {
+                "Aufnahme wird abgeschlossen und gespeichert …"
+            } else {
+                status
+            });
+        });
+        if let Some(progress) = progress {
+            ui.add(egui::ProgressBar::new(progress.clamp(0., 1.)).show_percentage());
+        }
     } else {
-        "Möchtest du die Aufnahme speichern oder verwerfen?"
-    });
+        ui.label("Möchtest du die Aufnahme speichern oder verwerfen?");
+    }
     if !error.is_empty() {
         ui.add_space(6.);
         ui.strong(error);
@@ -475,6 +514,7 @@ fn capture_controls(
         Phase::Recording => "Aufnahme läuft",
         Phase::Paused => "Aufnahme pausiert",
         Phase::Finishing => "",
+        Phase::Converting => "Audiospur wird zusammengeführt",
         Phase::Ready => "Aufnahme bereit zum Speichern",
         Phase::Error => "Aufnahme nicht möglich",
     };
@@ -486,6 +526,14 @@ fn capture_controls(
             && !session.is_save_pending(),
     ) {
         session.command(Command::Seek(position));
+    }
+    if phase == Phase::Converting {
+        let progress = session.snapshot().progress.unwrap_or(0.).clamp(0., 1.);
+        ui.add(
+            egui::ProgressBar::new(progress)
+                .show_percentage()
+                .text("Audiospur wird geprüft und zusammengeführt"),
+        );
     }
     level_meter(ui, session.snapshot().level, session.snapshot().peak);
     ui.horizontal(|ui| {
@@ -541,6 +589,11 @@ fn capture_controls(
                 let position = session.snapshot().position as u64;
                 let message = if status.is_empty() {
                     format!("{:02}:{:02}", seconds / 60, seconds % 60)
+                } else if phase == Phase::Converting {
+                    format!(
+                        "{status} · {:.0}%",
+                        session.snapshot().progress.unwrap_or(0.).clamp(0., 1.) * 100.
+                    )
                 } else if matches!(phase, Phase::Paused | Phase::Ready) {
                     format!(
                         "{status} · {:02}:{:02} / {:02}:{:02}",
@@ -974,7 +1027,7 @@ mod tests {
         crate::theme::install(&ctx);
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                unsaved_confirmation(ui, 440., false, "");
+                unsaved_confirmation(ui, 440., false, "", "", None);
             });
         });
         let rect = |label: &str| {

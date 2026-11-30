@@ -11,7 +11,7 @@ Beide Arten werden in einem gemeinsamen Audiobereich abspielbar, ihre Referenz- 
 
 ## Fotokommentarablauf
 
-Die Präsentation wählt ein Foto und öffnet eine Aufnahmesitzung. Application fragt Aufnahmegeräte ab, startet/pausiert/beendet die Aufnahme und hält den Sitzungszustand. Ein Plattformadapter greift auf Mikrofon und Audiodatei zu. Beim Speichern validiert die Domain die Beziehung zwischen Kommentar-ID, Audiodatei und Foto. Application veröffentlicht die Datei kollisionssicher und aktualisiert den maßgeblichen Fotodatensatz; die Kommentarübersicht wird als abgeleitete Projektion gepflegt.
+Die Präsentation wählt ein Foto und öffnet eine Aufnahmesitzung. Application fragt Aufnahmegeräte ab, startet/pausiert/beendet die Aufnahme und hält den Sitzungszustand. Ein Plattformadapter greift auf Mikrofon und Audiodatei zu. **Speichern übernimmt die Finalisierung**: Application fordert den Recorder zum Stoppen auf, wartet mit begrenzter Frist auf seinen Endstatus und startet danach den Hintergrundspeicherworker. Die Abfrage zeigt getrennte Fortschrittsphasen für Finalisierung, Audiozusammenführung, Prüfung, Kopie und Zuordnung. Bei ausbleibendem Recorderstatus bleibt der temporäre Stand erhalten und Speichern oder Verwerfen ist wieder möglich. Nach erfolgreichem Speichern oder bewusstem Verwerfen wird auch der angeforderte Bildwechsel fortgesetzt. Beim Speichern validiert die Domain die Beziehung zwischen Kommentar-ID, Audiodatei und Foto. Application veröffentlicht die Datei kollisionssicher und aktualisiert den maßgeblichen Fotodatensatz; die Kommentarübersicht wird als abgeleitete Projektion gepflegt.
 
 Kommentare können beim Foto wiedergegeben, neu aufgenommen oder entfernt werden. Bibliothekswechsel ist blockiert, solange eine Aufnahme ungespeichert ist oder gerade gespeichert wird.
 
@@ -20,6 +20,8 @@ Quellbereiche: `crates/domain/src/comments.rs`, `crates/application/src/comments
 ## Diary und Wiedergabe
 
 Die Application bereitet pro Jahr eine `DiaryTimeline` aus bestätigten Audioaufnahmen vor. Audiodauer bestimmt Segmentlänge, Zeit bestimmt Reihenfolge. Audiodateien werden durch einen Audioadapter geprüft; die native Wiedergabe wird über einen Playerport gesteuert. Die Präsentation synchronisiert Wiedergabe mit Galerieauswahl und stellt passende Fotos beziehungsweise Fotokommentare dar.
+
+Der kompakte Audioplayer über der Galerie hält eine Foto-/Kommentarprojektion für den aktuellen Filterbereich. Bei Änderung wird diese einmal aus den sichtbaren Medien aufgebaut; beim Auflösen gespeicherter Fotopfade wird ein temporärer Pfadindex über die Medien erstellt. So bleibt der Aufwand linear zur Bibliotheksgröße und vervielfacht sich nicht durch eine erneute Vollsuche pro Foto. Der eigentliche Audioabgleich und die Wiedergabe bleiben in ihren Sitzungen und Adaptern.
 
 Eine Datei im Audioordner ist nicht allein durch Dateiendung sicher ein gültiger Audiostream. Probes und Decodierung gehören in den Audioadapter. Der UI-Thread zeigt Sitzungszustand und Fortschritt an.
 

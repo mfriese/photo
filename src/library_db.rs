@@ -2,7 +2,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{path::Path, sync::Mutex, time::Duration};
 pub const FILE: &str = "yaml/library.sqlite";
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 // Covers all connections, including independent adapters and database replacement.
 static ACCESS: Mutex<()> = Mutex::new(());
 #[derive(Default)]
@@ -37,6 +37,10 @@ INSERT INTO index_state(id,instance) VALUES(1,lower(hex(randomblob(16))));
 CREATE TABLE media (
  path TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('photo','video','audio')),
  metadata_path TEXT NOT NULL, recorded_at TEXT, reference_at TEXT
+) STRICT;
+CREATE TABLE collection_inventory (path TEXT PRIMARY KEY) STRICT;
+CREATE TABLE collection_inventory_state (
+ id INTEGER PRIMARY KEY CHECK(id=1), completed_at TEXT NOT NULL
 ) STRICT;
 CREATE INDEX media_by_reference_time ON media(reference_at,path);
 CREATE INDEX media_by_kind_time ON media(kind,reference_at,path);
@@ -80,7 +84,7 @@ CREATE VIEW media_overview AS SELECT m.path,m.kind,m.metadata_path,m.recorded_at
  (SELECT seconds FROM audio_durations WHERE media_path=m.path) AS audio_seconds
  FROM media m;
 CREATE VIEW transcription_overview AS SELECT source_path,record_path,status,error,source_bytes,source_modified FROM transcription_jobs;
-PRAGMA user_version=2;
+PRAGMA user_version=3;
 PRAGMA application_id=1347634516;
 ";
 impl Database {
@@ -114,107 +118,255 @@ impl Database {
             .ok()
             .and_then(|v| v.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |v| v.as_nanos() as u64);
-        READER.with(|reader| {
-            let mut reader = reader.borrow_mut();
-            if reader
-                .as_ref()
-                .is_none_or(|(p, id, _)| p != &path || *id != identity)
-            {
-                let conn = Connection::open_with_flags(
-                    &path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                )
-                .map_err(|e| e.to_string())?;
-                conn.busy_timeout(Duration::from_secs(5))
+        let mut callback = Some(f);
+        loop {
+            let result = READER.with(|reader| -> Result<Option<T>, String> {
+                let mut reader = reader.borrow_mut();
+                if reader
+                    .as_ref()
+                    .is_none_or(|(p, id, _)| p != &path || *id != identity)
+                {
+                    let conn = Connection::open_with_flags(
+                        &path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                    )
                     .map_err(|e| e.to_string())?;
+                    conn.busy_timeout(Duration::from_secs(5))
+                        .map_err(|e| e.to_string())?;
+                    *reader = Some((path.clone(), identity, conn));
+                }
+                let conn = &reader.as_ref().unwrap().2;
                 let version: i64 = conn
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .map_err(|e| e.to_string())?;
                 let app: i64 = conn
                     .pragma_query_value(None, "application_id", |r| r.get(0))
                     .map_err(|e| e.to_string())?;
-                if version != SCHEMA || app != 1347634516 {
+                if app != 1347634516 {
+                    return Err("Keine PhotoSuite-Indexdatenbank".into());
+                }
+                if version == 2 {
+                    *reader = None;
+                    return Ok(None);
+                }
+                if version != SCHEMA {
                     return Err(
                         "Veraltetes oder fremdes Indexschema; Datenbank neu aufbauen".into(),
                     );
                 }
-                *reader = Some((path, identity, conn));
+                conn.execute_batch("BEGIN DEFERRED")
+                    .map_err(|e| e.to_string())?;
+                let result = callback.take().unwrap()(conn).map_err(|e| e.to_string());
+                let end = conn.execute_batch("ROLLBACK").map_err(|e| e.to_string());
+                end.and(result).map(Some)
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
-            let conn = &reader.as_ref().unwrap().2;
-            conn.execute_batch("BEGIN DEFERRED")
-                .map_err(|e| e.to_string())?;
-            let result = f(conn).map_err(|e| e.to_string());
-            let end = conn.execute_batch("ROLLBACK").map_err(|e| e.to_string());
-            end.and(result)
-        })
+            self.transaction(root, |_| Ok(()))?;
+        }
     }
     pub fn transaction<T>(
         &self,
         root: &Path,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
-        let _guard = ACCESS.lock().map_err(|_| "Datenbankzugriff unterbrochen")?;
-        let path = crate::metadata_fs::library_path(root, FILE, true)?;
-        crate::metadata_fs::check_file(&path)?;
-        for suffix in ["-journal", "-wal", "-shm"] {
-            crate::metadata_fs::check_file(
-                &path.with_file_name(format!("library.sqlite{suffix}")),
-            )?;
-        }
-        let canonical = path
-            .parent()
-            .ok_or("Datenbankordner fehlt")?
-            .canonicalize()
-            .map_err(|e| e.to_string())?
-            .join("library.sqlite");
-        let mut conn = Connection::open_with_flags(
-            &canonical,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|e| format!("Bibliotheksindex nicht lesbar; Neuaufbau erforderlich: {e}"))?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|e| e.to_string())?;
-        conn.pragma_update(None, "foreign_keys", true)
-            .map_err(|e| e.to_string())?;
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(|e| e.to_string())?;
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(|e| format!("Bibliotheksindex beschädigt; Neuaufbau erforderlich: {e}"))?;
-        if version == 0 {
-            let tables:i64=conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-            if tables != 0 {
-                return Err("Unbekannte Datenbank; Datei bleibt unverändert".into());
+        let lock_started = std::time::Instant::now();
+        let mut last_wait_report = None;
+        let _guard = loop {
+            match ACCESS.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err("Datenbankzugriff unterbrochen".into());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let waited = lock_started.elapsed();
+                    if waited >= Duration::from_millis(250)
+                        && last_wait_report.is_none_or(|last: std::time::Instant| {
+                            last.elapsed() >= Duration::from_secs(2)
+                        })
+                    {
+                        let operation = crate::diagnostics::current_operation()
+                            .map(|(_, name)| name)
+                            .unwrap_or_else(|| "unscoped".into());
+                        crate::diagnostics::event(
+                            root,
+                            format!(
+                                "database.access_lock.waiting operation={operation} waited_ms={}",
+                                waited.as_millis()
+                            ),
+                        );
+                        last_wait_report = Some(std::time::Instant::now());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
-            conn.pragma_update(None, "journal_mode", "DELETE")
+        };
+        let lock_wait_ms = lock_started.elapsed().as_millis();
+        if lock_wait_ms >= 50 {
+            crate::diagnostics::event(
+                root,
+                format!("database.access_lock.acquired waited_ms={lock_wait_ms}"),
+            );
+        }
+        let transaction_started = std::time::Instant::now();
+        let operation = crate::diagnostics::current_operation().map(|(_, name)| name);
+        if let Some(operation) = &operation {
+            crate::diagnostics::event(
+                root,
+                format!("database.transaction.begin operation={operation}"),
+            );
+        }
+        let transaction_result = (|| {
+            let path = crate::metadata_fs::library_path(root, FILE, true)?;
+            crate::metadata_fs::check_file(&path)?;
+            for suffix in ["-journal", "-wal", "-shm"] {
+                crate::metadata_fs::check_file(
+                    &path.with_file_name(format!("library.sqlite{suffix}")),
+                )?;
+            }
+            let canonical = path
+                .parent()
+                .ok_or("Datenbankordner fehlt")?
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .join("library.sqlite");
+            let mut conn = Connection::open_with_flags(
+                &canonical,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|e| format!("Bibliotheksindex nicht lesbar; Neuaufbau erforderlich: {e}"))?;
+            conn.busy_timeout(Duration::from_secs(5))
                 .map_err(|e| e.to_string())?;
+            conn.pragma_update(None, "foreign_keys", true)
+                .map_err(|e| e.to_string())?;
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(|e| e.to_string())?;
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(|e| format!("Bibliotheksindex beschädigt; Neuaufbau erforderlich: {e}"))?;
+            if version == 0 {
+                let tables:i64=conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+                if tables != 0 {
+                    return Err("Unbekannte Datenbank; Datei bleibt unverändert".into());
+                }
+                conn.pragma_update(None, "journal_mode", "DELETE")
+                    .map_err(|e| e.to_string())?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                tx.execute_batch(DDL).map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            } else if version == 2 {
+                let app: i64 = conn
+                    .pragma_query_value(None, "application_id", |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                if app != 1347634516 {
+                    return Err("Keine PhotoSuite-Indexdatenbank".into());
+                }
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                tx.execute_batch(
+                    "CREATE TABLE collection_inventory (path TEXT PRIMARY KEY) STRICT;
+                 CREATE TABLE collection_inventory_state (
+                   id INTEGER PRIMARY KEY CHECK(id=1), completed_at TEXT NOT NULL
+                 ) STRICT;
+                 PRAGMA user_version=3;",
+                )
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            } else if version != SCHEMA {
+                return Err(
+                    "Veraltetes Indexschema; aus Einzel-YAMLs neu aufbauen (keine Migration)"
+                        .into(),
+                );
+            }
+            let app: i64 = conn
+                .pragma_query_value(None, "application_id", |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if app != 1347634516 {
+                return Err("Keine PhotoSuite-Indexdatenbank".into());
+            }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            tx.execute_batch(DDL).map_err(|e| e.to_string())?;
+            let result = f(&tx).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
-        } else if version != SCHEMA {
-            return Err(
-                "Veraltetes Indexschema; aus Einzel-YAMLs neu aufbauen (keine Migration)".into(),
-            );
+            Ok(result)
+        })();
+        if let Some(operation) = operation {
+            let elapsed_ms = transaction_started.elapsed().as_millis();
+            match &transaction_result {
+                Ok(_) => crate::diagnostics::event(
+                    root,
+                    format!(
+                        "database.transaction.complete operation={operation} elapsed_ms={elapsed_ms}"
+                    ),
+                ),
+                Err(error) => crate::diagnostics::event(
+                    root,
+                    format!(
+                        "database.transaction.failed operation={operation} elapsed_ms={elapsed_ms} error={error}"
+                    ),
+                ),
+            }
         }
-        let app: i64 = conn
-            .pragma_query_value(None, "application_id", |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if app != 1347634516 {
-            return Err("Keine PhotoSuite-Indexdatenbank".into());
-        }
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        let result = f(&tx).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(result)
+        transaction_result
+    }
+
+    pub fn collection_inventory(&self, root: &Path) -> Result<Option<Vec<String>>, String> {
+        self.read(root, |connection| {
+            let complete: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM collection_inventory_state WHERE id=1)",
+                [],
+                |row| row.get(0),
+            )?;
+            if !complete {
+                return Ok(None);
+            }
+            let mut statement =
+                connection.prepare("SELECT path FROM collection_inventory ORDER BY path DESC")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map(Some)
+        })
+    }
+
+    pub fn replace_collection_inventory(
+        &self,
+        root: &Path,
+        paths: &[String],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        self.transaction(root, |transaction| {
+            transaction.execute("DELETE FROM collection_inventory", [])?;
+            let mut insert =
+                transaction.prepare_cached("INSERT INTO collection_inventory(path) VALUES(?1)")?;
+            for path in paths {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(invalid("Aktualisierung des Medienbestands abgebrochen"));
+                }
+                crate::domain::tags::LibraryFile::new(path.clone())
+                    .and_then(|file| file.metadata_path().map(|_| file))
+                    .map_err(invalid)?;
+                if !crate::domain::Media::from_path(path.clone().into(), String::new()).is_some() {
+                    return Err(invalid("Ungültiger Medienpfad im Inventar"));
+                }
+                insert.execute([path])?;
+            }
+            transaction.execute(
+                "INSERT INTO collection_inventory_state(id,completed_at) VALUES(1,CURRENT_TIMESTAMP)
+                 ON CONFLICT(id) DO UPDATE SET completed_at=CURRENT_TIMESTAMP",
+                [],
+            )?;
+            Ok(())
+        })
     }
 }
 pub fn revision(tx: &Connection, section: Section) -> rusqlite::Result<Option<Vec<u8>>> {
@@ -375,6 +527,72 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schema_two_read_migrates_without_losing_existing_media_and_keeps_snapshot_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("yaml")).unwrap();
+        let connection = Connection::open(root.path().join(FILE)).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA application_id=1347634516;
+                 PRAGMA user_version=2;
+                 CREATE TABLE media(path TEXT PRIMARY KEY,kind TEXT NOT NULL,metadata_path TEXT NOT NULL,recorded_at TEXT,reference_at TEXT) STRICT;
+                 INSERT INTO media VALUES('2024/01/a.jpg','photo','yaml/2024/01/a.jpg.yaml',NULL,NULL);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let db = Database;
+        db.read(root.path(), |reader| {
+            let version: i64 = reader.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let paths: i64 =
+                reader.query_row("SELECT count(*) FROM media", [], |row| row.get(0))?;
+            let complete: bool = reader.query_row(
+                "SELECT EXISTS(SELECT 1 FROM collection_inventory_state WHERE id=1)",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(version, 3);
+            assert_eq!(paths, 1);
+            assert!(!complete);
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.collection_inventory(root.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn inventory_snapshot_is_atomic_and_cancel_keeps_the_previous_complete_state() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database;
+        db.transaction(root.path(), |_| Ok(())).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(db.collection_inventory(root.path()).unwrap().is_none());
+        db.replace_collection_inventory(
+            root.path(),
+            &["2024/01/a.jpg".into(), "2025/02/b.mov".into()],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            db.collection_inventory(root.path()).unwrap(),
+            Some(vec!["2025/02/b.mov".into(), "2024/01/a.jpg".into()])
+        );
+
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            db.replace_collection_inventory(root.path(), &["2026/a.jpg".into()], &cancelled)
+                .is_err()
+        );
+        assert_eq!(
+            db.collection_inventory(root.path()).unwrap(),
+            Some(vec!["2025/02/b.mov".into(), "2024/01/a.jpg".into()])
+        );
+        db.replace_collection_inventory(root.path(), &[], &cancel)
+            .unwrap();
+        assert_eq!(db.collection_inventory(root.path()).unwrap(), Some(vec![]));
+    }
+
     #[test]
     fn read_snapshot_allows_a_writer_reservation_and_reopens_after_database_replacement() {
         let root = tempfile::tempdir().unwrap();

@@ -1,9 +1,31 @@
 use crate::domain::{Media, matches_group};
 use crate::ports::MediaRepository;
 pub fn visible(items: &[Media], query: &str, group: Option<&str>, videos_only: bool) -> Vec<usize> {
-    let query = query.to_lowercase();
+    let mut result = visible_unsorted(items, query, group, videos_only);
     let diary = crate::domain::diary::audio_year(group.unwrap_or("")).is_some();
-    let mut result: Vec<_> = items
+    if !diary {
+        sort_newest_by(items, &mut result, capture_stamp);
+    }
+    result
+}
+
+/// Filter without sorting, for live inventory batches while the collection is growing.
+pub fn visible_unsorted(
+    items: &[Media],
+    query: &str,
+    group: Option<&str>,
+    videos_only: bool,
+) -> Vec<usize> {
+    let diary = crate::domain::diary::audio_year(group.unwrap_or("")).is_some();
+    if !diary && query.is_empty() && group.is_none() && !videos_only {
+        return items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, media)| (!media.is_audio()).then_some(index))
+            .collect();
+    }
+    let query = query.to_lowercase();
+    items
         .iter()
         .enumerate()
         .filter(|(_, m)| {
@@ -18,11 +40,7 @@ pub fn visible(items: &[Media], query: &str, group: Option<&str>, videos_only: b
                 && m.path().to_string_lossy().to_lowercase().contains(&query)
         })
         .map(|(i, _)| i)
-        .collect();
-    if !diary {
-        sort_newest_by(items, &mut result, capture_stamp);
-    }
-    result
+        .collect()
 }
 
 /// Borrow canonical filename timestamps without metadata reads or per-comparison parsing.
@@ -86,6 +104,16 @@ mod tests {
         assert_eq!(visible(&items, "holiday", Some("2024"), true), vec![0, 1]);
         assert_eq!(visible(&items, "", Some("2024/01"), false), vec![0]);
         assert!(visible(&items, "missing", None, false).is_empty());
+    }
+
+    #[test]
+    fn unsorted_visibility_preserves_incremental_inventory_order() {
+        let items = vec![
+            Media::from_path("2024/01/img_20240101_120000.jpg".into(), "2024/01".into()).unwrap(),
+            Media::from_path("2025/01/img_20250101_120000.jpg".into(), "2025/01".into()).unwrap(),
+        ];
+        assert_eq!(visible_unsorted(&items, "", None, false), [0, 1]);
+        assert_eq!(visible(&items, "", None, false), [1, 0]);
     }
 }
 

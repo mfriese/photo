@@ -137,6 +137,7 @@ impl CommentRecorder for NativeCommentRecorder {
                         Some("recording") => CapturePhase::Recording,
                         Some("paused") => CapturePhase::Paused,
                         Some("finishing") => CapturePhase::Finishing,
+                        Some("converting") => CapturePhase::Converting,
                         Some("ready") => CapturePhase::Ready,
                         Some("error") => CapturePhase::Error,
                         _ => CapturePhase::Idle,
@@ -182,6 +183,10 @@ impl CommentRecorder for NativeCommentRecorder {
                             .unwrap_or_default(),
                         playing: v["playing"].as_bool().unwrap_or(false),
                         message: v["message"].as_str().unwrap_or("").into(),
+                        progress: v["progress"]
+                            .as_f64()
+                            .filter(|n| n.is_finite())
+                            .map(|n| n.clamp(0., 1.) as f32),
                     }
                 }
                 Err(message) => CaptureSnapshot {

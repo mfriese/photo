@@ -52,7 +52,7 @@ int main(int argc,char **argv){@autoreleasepool{
  NSData *originalTakeBytes=[NSData dataWithContentsOfURL:r.file];assert(originalTakeBytes.length>0);
  r.insertion=.25;r.finishPhase=@"paused";r.segment=replacement;r.phase=@"finishing";
  NSArray *beforePause=r.wave.copy;double beforeStart=r.waveStart;
- dispatch_sync(r.queue,^{[r finishFile:replacement error:nil];});NSDate *editDeadline=[NSDate dateWithTimeIntervalSinceNow:10];while([snapshot(r)[@"phase"] isEqual:@"finishing"]&&editDeadline.timeIntervalSinceNow>0)pump(.01);
+ dispatch_sync(r.queue,^{[r finishFile:replacement error:nil];});NSDictionary *conversion=snapshot(r);BOOL sawConversion=[conversion[@"phase"] isEqual:@"converting"];NSDate *editDeadline=[NSDate dateWithTimeIntervalSinceNow:10];while(([snapshot(r)[@"phase"] isEqual:@"finishing"]||[snapshot(r)[@"phase"] isEqual:@"converting"])&&editDeadline.timeIntervalSinceNow>0){NSDictionary *active=snapshot(r);if([active[@"phase"] isEqual:@"converting"]){sawConversion=YES;double progress=[active[@"progress"] doubleValue];assert(isfinite(progress)&&progress>=0&&progress<=1);}pump(.01);}assert(sawConversion);
  NSDictionary *edited=snapshot(r);BOOL exportFailed=[edited[@"edit_failed"] boolValue];
  assert([edited[@"phase"] isEqual:@"paused"]);assert([r.wave isEqualToArray:beforePause]);assert(r.waveStart==beforeStart);assert([edited[@"wave_span"] doubleValue]==32.);
  if(exportFailed){
