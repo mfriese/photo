@@ -22,6 +22,8 @@ impl Suite {
                         || c.count / super::INVENTORY_FACET_REFRESH_INTERVAL
                             != self.items.len() / super::INVENTORY_FACET_REFRESH_INTERVAL))
         }) {
+            let _operation = crate::diagnostics::operation(root, "ui.tag_options_rebuild");
+            crate::diagnostics::ui_checkpoint(root, "ui.tag_options.rebuild");
             let candidates = photosuite_application::application::visible_unsorted(
                 &self.items,
                 "",
@@ -34,6 +36,7 @@ impl Suite {
                 catalog,
                 &candidates,
             );
+            crate::diagnostics::ui_checkpoint(root, "ui.tag_options.publish");
             self.tag_view.options_cache = Some(super::tags::TagOptionsCache {
                 version,
                 count: self.items.len(),

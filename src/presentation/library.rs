@@ -56,16 +56,23 @@ impl super::Suite {
                 ui.spacing_mut().interact_size.y = 20.;
                 ui.spacing_mut().button_padding.y = 1.;
                 ui.visuals_mut().collapsing_header_frame = true;
-                let mut years = self.collection.groups().clone();
-                for (year,months) in photosuite_application::date_correction::groups(&self.date_corrections.catalog) {years.entry(year).or_default().extend(months);}
-                // Tests and a manually supplied collection may have no loading session.
-                if years.is_empty() {
-                    for media in &self.items {
-                        let group = media.group();
-                        let year = group.split(std::path::MAIN_SEPARATOR).next().unwrap_or(group);
-                        years.entry(year.into()).or_default().insert(group.into());
+                let years = {
+                    let _operation = self
+                        .root
+                        .as_deref()
+                        .map(|root| crate::diagnostics::operation(root, "ui.sidebar_year_groups"));
+                    let mut years = self.collection.groups().clone();
+                    for (year,months) in photosuite_application::date_correction::groups(&self.date_corrections.catalog) {years.entry(year).or_default().extend(months);}
+                    // Tests and a manually supplied collection may have no loading session.
+                    if years.is_empty() {
+                        for media in &self.items {
+                            let group = media.group();
+                            let year = group.split(std::path::MAIN_SEPARATOR).next().unwrap_or(group);
+                            years.entry(year.into()).or_default().insert(group.into());
+                        }
                     }
-                }
+                    years
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("library_years")
                     .auto_shrink([false, false])
@@ -127,9 +134,19 @@ impl super::Suite {
                                         || cache.count / super::INVENTORY_FACET_REFRESH_INTERVAL
                                             != self.items.len() / super::INVENTORY_FACET_REFRESH_INTERVAL))
                         }) {
+                            let _operation = self
+                                .root
+                                .as_deref()
+                                .map(|root| crate::diagnostics::operation(root, "ui.place_options_rebuild"));
+                            if let Some(root) = self.root.as_deref() {
+                                crate::diagnostics::ui_checkpoint(root, "ui.place_options.rebuild");
+                            }
                             let candidates=photosuite_application::application::visible_unsorted(&self.items,"",self.group.as_deref(),false);
                             let rows=self.root.as_ref().map(|root|self.place_filter.catalog().options_in_scope(&self.items,root,&candidates)).unwrap_or_default();
                             self.place_options=Some(PlaceOptionsCache {revision:self.place_filter.revision(),count:self.items.len(),loading,group:self.group.clone(),rows});
+                            if let Some(root) = self.root.as_deref() {
+                                crate::diagnostics::ui_checkpoint(root, "ui.place_options.publish");
+                            }
                         }
                         let options=self.place_options.as_ref().map(|cache|cache.rows.as_slice()).unwrap_or(&[]);
                         if options.is_empty() {

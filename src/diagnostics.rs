@@ -28,7 +28,7 @@ use std::{
 const LOG_FILE: &str = "yaml/diagnostics.log";
 #[cfg(not(test))]
 const LEGACY_LOG_FILE: &str = "yaml/photosuite-diagnostics.log";
-const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_LOG_BYTES: u64 = 50 * 1024 * 1024;
 #[cfg(not(test))]
 const CHANNEL_CAPACITY: usize = 4096;
 #[cfg(not(test))]
@@ -155,8 +155,14 @@ pub(crate) fn event(root: &Path, message: impl AsRef<str>) {
             .get_or_init(Instant::now)
             .elapsed()
             .as_millis();
+        let dropped = logger.dropped.swap(0, Ordering::Relaxed);
+        let dropped_field = if dropped == 0 {
+            String::new()
+        } else {
+            format!(" dropped_events={dropped}")
+        };
         let line = format!(
-            "utc_ms={wall_ms} elapsed_ms={elapsed_ms} thread={:?} {message}",
+            "utc_ms={wall_ms} elapsed_ms={elapsed_ms} thread={:?}{dropped_field} {message}",
             thread::current().id()
         );
         match logger.sender.try_send(Command::Event {
@@ -165,7 +171,9 @@ pub(crate) fn event(root: &Path, message: impl AsRef<str>) {
         }) {
             Ok(()) => {}
             Err(_) => {
-                logger.dropped.fetch_add(1, Ordering::Relaxed);
+                logger
+                    .dropped
+                    .fetch_add(dropped.saturating_add(1), Ordering::Relaxed);
             }
         }
     }
@@ -386,7 +394,7 @@ mod tests {
 
     #[test]
     fn fifo_compaction_keeps_newest_complete_lines_in_one_file() {
-        assert_eq!(MAX_LOG_BYTES, 20 * 1024 * 1024);
+        assert_eq!(MAX_LOG_BYTES, 50 * 1024 * 1024);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("diagnostics.log");
         fs::write(&path, b"oldest\nmiddle\nnewest\n").unwrap();

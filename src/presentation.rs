@@ -537,7 +537,13 @@ impl eframe::App for Suite {
                 crate::diagnostics::event(root, "ui.update.begin");
             }
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.date_corrections");
+        }
         self.poll_date_corrections(ctx);
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.index_maintenance");
+        }
         self.index_maintenance.poll();
         if self.index_maintenance.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -550,6 +556,9 @@ impl eframe::App for Suite {
         {
             self.load_library(root, true, true);
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.place_filter");
+        }
         let place_refresh = (self.geo_sweep.complete(), self.photo_location.busy());
         if self.place_refresh != Some(place_refresh) {
             self.place_filter.refresh();
@@ -559,13 +568,22 @@ impl eframe::App for Suite {
         if self.place_filter.pending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.geo_markers");
+        }
         self.geo_markers.poll();
         if self.geo_markers.loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.photo_location");
+        }
         self.photo_location.poll();
         if self.photo_location.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.geodata");
         }
         self.geodata.poll();
         let dataset = self
@@ -582,19 +600,37 @@ impl eframe::App for Suite {
         if self.geodata.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.transcription");
+        }
         self.transcription.poll();
         if self.transcription.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.startup");
+        }
         self.poll_startup(ctx);
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.comments");
+        }
         self.poll_comments(ctx);
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.media_dates");
+        }
         self.media_dates.poll();
         if self.media_dates.is_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.organization");
+        }
         self.organization.poll();
         if self.organization.loading() || self.organization.saving() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.audio_preparation");
         }
         self.audio_preparation.poll();
         if !self.audio_preparation.error().is_empty() {
@@ -603,14 +639,23 @@ impl eframe::App for Suite {
         if self.audio_preparation.is_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.diary_catalog");
+        }
         self.diary_catalog.poll();
         if self.diary_catalog.is_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.diary_player");
         }
         self.diary.poll(self.services.audio_player.as_ref());
         self.poll_audio_player(ctx);
         if self.diary.is_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.photo_editor");
         }
         if let Some(saved) = self.editor.poll() {
             match saved.result {
@@ -634,6 +679,9 @@ impl eframe::App for Suite {
         }
         if self.editor.is_saving() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.poll.local_commands");
         }
         let mut pending = self.local_media_commands(ctx);
         self.poll_library_settings(ctx);
@@ -668,6 +716,10 @@ impl eframe::App for Suite {
                         }
                     }
                     if self.audio_library.complete() {
+                        let _operation = crate::diagnostics::operation(
+                            &collection.root,
+                            "ui.organization.observe_collection",
+                        );
                         self.organization.observe_media(
                             &collection.root,
                             &collection.items,
