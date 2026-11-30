@@ -48,6 +48,11 @@ impl MediaRepository for FileSystemRepository {
         paths: &[PathBuf],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(), String> {
+        let _phase = crate::diagnostics::operation(root, "collection.sqlite_inventory_publish");
+        crate::diagnostics::event(
+            root,
+            format!("collection.sqlite_inventory.begin paths={}", paths.len()),
+        );
         let relative = paths
             .iter()
             .map(|path| {
@@ -58,7 +63,17 @@ impl MediaRepository for FileSystemRepository {
                     .ok_or_else(|| "Medienpfad ist nicht darstellbar".to_owned())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        crate::library_db::Database.replace_collection_inventory(root, &relative, cancel)
+        let result =
+            crate::library_db::Database.replace_collection_inventory(root, &relative, cancel);
+        crate::diagnostics::event(
+            root,
+            format!(
+                "collection.sqlite_inventory.end paths={} result={}",
+                relative.len(),
+                if result.is_ok() { "ok" } else { "error" }
+            ),
+        );
+        result
     }
 
     fn partitions(&self, root: &Path) -> Result<Option<Vec<String>>, String> {

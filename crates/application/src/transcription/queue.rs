@@ -1905,6 +1905,10 @@ mod tests {
         let catalog = queue.catalog.as_ref().unwrap();
         assert!(catalog.complete);
         assert_eq!(catalog.sources.len(), 2);
+        let progress = previous.as_ref().unwrap().progress();
+        assert_eq!(progress.checked, partial.len());
+        assert_eq!(progress.total, partial.len());
+        assert!(progress.current.is_none());
     }
 
     #[test]

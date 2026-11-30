@@ -173,50 +173,120 @@ impl Database {
         root: &Path,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
-        let _guard = ACCESS.lock().map_err(|_| "Datenbankzugriff unterbrochen")?;
-        let path = crate::metadata_fs::library_path(root, FILE, true)?;
-        crate::metadata_fs::check_file(&path)?;
-        for suffix in ["-journal", "-wal", "-shm"] {
-            crate::metadata_fs::check_file(
-                &path.with_file_name(format!("library.sqlite{suffix}")),
-            )?;
-        }
-        let canonical = path
-            .parent()
-            .ok_or("Datenbankordner fehlt")?
-            .canonicalize()
-            .map_err(|e| e.to_string())?
-            .join("library.sqlite");
-        let mut conn = Connection::open_with_flags(
-            &canonical,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|e| format!("Bibliotheksindex nicht lesbar; Neuaufbau erforderlich: {e}"))?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|e| e.to_string())?;
-        conn.pragma_update(None, "foreign_keys", true)
-            .map_err(|e| e.to_string())?;
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(|e| e.to_string())?;
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(|e| format!("Bibliotheksindex beschädigt; Neuaufbau erforderlich: {e}"))?;
-        if version == 0 {
-            let tables:i64=conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-            if tables != 0 {
-                return Err("Unbekannte Datenbank; Datei bleibt unverändert".into());
+        let lock_started = std::time::Instant::now();
+        let mut last_wait_report = None;
+        let _guard = loop {
+            match ACCESS.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err("Datenbankzugriff unterbrochen".into());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let waited = lock_started.elapsed();
+                    if waited >= Duration::from_millis(250)
+                        && last_wait_report.is_none_or(|last: std::time::Instant| {
+                            last.elapsed() >= Duration::from_secs(2)
+                        })
+                    {
+                        let operation = crate::diagnostics::current_operation()
+                            .map(|(_, name)| name)
+                            .unwrap_or_else(|| "unscoped".into());
+                        crate::diagnostics::event(
+                            root,
+                            format!(
+                                "database.access_lock.waiting operation={operation} waited_ms={}",
+                                waited.as_millis()
+                            ),
+                        );
+                        last_wait_report = Some(std::time::Instant::now());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
-            conn.pragma_update(None, "journal_mode", "DELETE")
+        };
+        let lock_wait_ms = lock_started.elapsed().as_millis();
+        if lock_wait_ms >= 50 {
+            crate::diagnostics::event(
+                root,
+                format!("database.access_lock.acquired waited_ms={lock_wait_ms}"),
+            );
+        }
+        let transaction_started = std::time::Instant::now();
+        let operation = crate::diagnostics::current_operation().map(|(_, name)| name);
+        if let Some(operation) = &operation {
+            crate::diagnostics::event(
+                root,
+                format!("database.transaction.begin operation={operation}"),
+            );
+        }
+        let transaction_result = (|| {
+            let path = crate::metadata_fs::library_path(root, FILE, true)?;
+            crate::metadata_fs::check_file(&path)?;
+            for suffix in ["-journal", "-wal", "-shm"] {
+                crate::metadata_fs::check_file(
+                    &path.with_file_name(format!("library.sqlite{suffix}")),
+                )?;
+            }
+            let canonical = path
+                .parent()
+                .ok_or("Datenbankordner fehlt")?
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .join("library.sqlite");
+            let mut conn = Connection::open_with_flags(
+                &canonical,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|e| format!("Bibliotheksindex nicht lesbar; Neuaufbau erforderlich: {e}"))?;
+            conn.busy_timeout(Duration::from_secs(5))
                 .map_err(|e| e.to_string())?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+            conn.pragma_update(None, "foreign_keys", true)
                 .map_err(|e| e.to_string())?;
-            tx.execute_batch(DDL).map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-        } else if version == 2 {
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(|e| e.to_string())?;
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(|e| format!("Bibliotheksindex beschädigt; Neuaufbau erforderlich: {e}"))?;
+            if version == 0 {
+                let tables:i64=conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+                if tables != 0 {
+                    return Err("Unbekannte Datenbank; Datei bleibt unverändert".into());
+                }
+                conn.pragma_update(None, "journal_mode", "DELETE")
+                    .map_err(|e| e.to_string())?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                tx.execute_batch(DDL).map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            } else if version == 2 {
+                let app: i64 = conn
+                    .pragma_query_value(None, "application_id", |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                if app != 1347634516 {
+                    return Err("Keine PhotoSuite-Indexdatenbank".into());
+                }
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                tx.execute_batch(
+                    "CREATE TABLE collection_inventory (path TEXT PRIMARY KEY) STRICT;
+                 CREATE TABLE collection_inventory_state (
+                   id INTEGER PRIMARY KEY CHECK(id=1), completed_at TEXT NOT NULL
+                 ) STRICT;
+                 PRAGMA user_version=3;",
+                )
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            } else if version != SCHEMA {
+                return Err(
+                    "Veraltetes Indexschema; aus Einzel-YAMLs neu aufbauen (keine Migration)"
+                        .into(),
+                );
+            }
             let app: i64 = conn
                 .pragma_query_value(None, "application_id", |r| r.get(0))
                 .map_err(|e| e.to_string())?;
@@ -226,32 +296,28 @@ impl Database {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            tx.execute_batch(
-                "CREATE TABLE collection_inventory (path TEXT PRIMARY KEY) STRICT;
-                 CREATE TABLE collection_inventory_state (
-                   id INTEGER PRIMARY KEY CHECK(id=1), completed_at TEXT NOT NULL
-                 ) STRICT;
-                 PRAGMA user_version=3;",
-            )
-            .map_err(|e| e.to_string())?;
+            let result = f(&tx).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
-        } else if version != SCHEMA {
-            return Err(
-                "Veraltetes Indexschema; aus Einzel-YAMLs neu aufbauen (keine Migration)".into(),
-            );
+            Ok(result)
+        })();
+        if let Some(operation) = operation {
+            let elapsed_ms = transaction_started.elapsed().as_millis();
+            match &transaction_result {
+                Ok(_) => crate::diagnostics::event(
+                    root,
+                    format!(
+                        "database.transaction.complete operation={operation} elapsed_ms={elapsed_ms}"
+                    ),
+                ),
+                Err(error) => crate::diagnostics::event(
+                    root,
+                    format!(
+                        "database.transaction.failed operation={operation} elapsed_ms={elapsed_ms} error={error}"
+                    ),
+                ),
+            }
         }
-        let app: i64 = conn
-            .pragma_query_value(None, "application_id", |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if app != 1347634516 {
-            return Err("Keine PhotoSuite-Indexdatenbank".into());
-        }
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        let result = f(&tx).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(result)
+        transaction_result
     }
 
     pub fn collection_inventory(&self, root: &Path) -> Result<Option<Vec<String>>, String> {

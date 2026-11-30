@@ -190,6 +190,14 @@ impl InventorySync<'_> {
                     };
                     match result {
                         Ok(inventory) => {
+                            // Progress messages are intentionally lossy. Publish a definitive
+                            // terminal value when the complete result is accepted so the UI can
+                            // never retain the last intermediate count after the worker exits.
+                            revision.progress = InventoryProgress {
+                                checked: items.len(),
+                                total: items.len(),
+                                current: None,
+                            };
                             if worker.refresh_audio {
                                 self.audio.retry();
                             }

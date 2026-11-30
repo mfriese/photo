@@ -8,6 +8,10 @@ use photosuite_application::transcription::queue::{Indicator, Mode, Phase};
 impl Suite {
     pub(super) fn poll_transcription_queue(&mut self, ctx: &egui::Context) {
         use photosuite_application::processing::maintenance::{Input, Maintenance};
+        let tick_started = std::time::Instant::now();
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.transcription_maintenance.advance");
+        }
         let update = Maintenance {
             audio: &mut self.audio_library,
             geo: &mut self.geo_sweep,
@@ -29,6 +33,55 @@ impl Suite {
             &mut self.transcription_seen,
             &mut self.audio_library_revision,
         );
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.transcription_maintenance.report");
+        }
+        if let Some(root) = self.root.as_deref() {
+            let audio_progress = self.audio_library.progress();
+            let inventory_progress = self
+                .transcription_seen
+                .as_ref()
+                .map(|inventory| inventory.progress());
+            let state = format!(
+                "audio_stage={} audio_busy={} audio_progress={}/{} inventory_busy={} inventory_progress={}/{} gps_busy={} gps_progress={}/{} queue_busy={} queue_planning={} queue_held={} queue_mode={:?} pending={}",
+                self.audio_library
+                    .stage()
+                    .map_or("none", |stage| stage.label()),
+                self.audio_library.busy(),
+                audio_progress.checked,
+                audio_progress.total,
+                self.transcription_seen
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.busy()),
+                inventory_progress.map_or(0, |progress| progress.checked),
+                inventory_progress.map_or(0, |progress| progress.total),
+                self.geo_sweep.busy(),
+                self.geo_sweep.progress().checked,
+                self.geo_sweep.progress().total,
+                self.transcription_queue.busy(),
+                self.transcription_queue.planning(),
+                self.transcription_queue.held(),
+                self.transcription_queue.mode(),
+                update.pending,
+            );
+            if self.diagnostics_processing_state != state {
+                crate::diagnostics::event(root, format!("processing.transition {state}"));
+                self.diagnostics_processing_state = state;
+            }
+            if let Some(error) = &update.error {
+                crate::diagnostics::event(root, "processing.error reported=true");
+                let _ = error;
+            }
+        }
+        let tick_ms = tick_started.elapsed().as_millis();
+        if tick_ms >= 50
+            && let Some(root) = self.root.as_deref()
+        {
+            crate::diagnostics::event(
+                root,
+                format!("ui.processing_tick.slow elapsed_ms={tick_ms}"),
+            );
+        }
         if update.audio_changed {
             self.audio_header.draft = Default::default();
         }

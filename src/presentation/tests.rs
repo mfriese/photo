@@ -299,6 +299,8 @@ pub(super) fn test_suite() -> Suite {
         videos_only: true,
         square_previews: true,
         show_library: true,
+        diagnostics_last_heartbeat: std::time::Instant::now(),
+        diagnostics_processing_state: String::new(),
     }
 }
 #[test]

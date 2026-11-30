@@ -21,6 +21,8 @@ Quellbereiche: `crates/domain/src/comments.rs`, `crates/application/src/comments
 
 Die Application bereitet pro Jahr eine `DiaryTimeline` aus bestätigten Audioaufnahmen vor. Audiodauer bestimmt Segmentlänge, Zeit bestimmt Reihenfolge. Audiodateien werden durch einen Audioadapter geprüft; die native Wiedergabe wird über einen Playerport gesteuert. Die Präsentation synchronisiert Wiedergabe mit Galerieauswahl und stellt passende Fotos beziehungsweise Fotokommentare dar.
 
+Der kompakte Audioplayer über der Galerie hält eine Foto-/Kommentarprojektion für den aktuellen Filterbereich. Bei Änderung wird diese einmal aus den sichtbaren Medien aufgebaut; beim Auflösen gespeicherter Fotopfade wird ein temporärer Pfadindex über die Medien erstellt. So bleibt der Aufwand linear zur Bibliotheksgröße und vervielfacht sich nicht durch eine erneute Vollsuche pro Foto. Der eigentliche Audioabgleich und die Wiedergabe bleiben in ihren Sitzungen und Adaptern.
+
 Eine Datei im Audioordner ist nicht allein durch Dateiendung sicher ein gültiger Audiostream. Probes und Decodierung gehören in den Audioadapter. Der UI-Thread zeigt Sitzungszustand und Fortschritt an.
 
 Quellbereiche: `crates/domain/src/diary.rs`, `diary_timeline.rs`, `audio_date.rs`; `crates/application/src/diary.rs`, `diary_preparation.rs`, `audio_library.rs`; Desktop: `src/audio.rs`, `src/audio_player.rs`, `src/audio_library_fs.rs`, `src/presentation/diary.rs`, `src/presentation/audio_header.rs`.

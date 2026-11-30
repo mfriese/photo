@@ -509,10 +509,15 @@ impl super::Suite {
         let Some(paths) = &self.audio_header.gallery_photo_paths else {
             return Vec::new();
         };
+        let by_path: std::collections::HashMap<_, _> = self
+            .items
+            .iter()
+            .filter(|media| media.is_photo())
+            .map(|media| (media.path(), media))
+            .collect();
         paths
             .iter()
-            .filter_map(|path| self.items.iter().find(|media| media.path() == path))
-            .filter(|media| media.is_photo())
+            .filter_map(|path| by_path.get(path.as_path()).copied())
             .cloned()
             .collect()
     }
@@ -821,6 +826,30 @@ mod tests {
                     std::path::PathBuf::from("/Fotos/2025/01/two.jpg"),
                 ][..]
             )
+        );
+    }
+
+    #[test]
+    fn gallery_photo_projection_resolves_cached_paths_in_their_existing_order() {
+        let mut suite = super::super::layout_tests::test_suite();
+        let first = Media::from_path("/Fotos/2024/first.jpg".into(), "2024".into()).unwrap();
+        let video = Media::from_path("/Fotos/2024/clip.mov".into(), "2024".into()).unwrap();
+        let second = Media::from_path("/Fotos/2024/second.jpg".into(), "2024".into()).unwrap();
+        suite.audio_header.gallery_photo_paths = Some(vec![
+            second.path().to_owned(),
+            "/Fotos/removed.jpg".into(),
+            first.path().to_owned(),
+        ]);
+        suite.items = vec![first.clone(), video, second.clone()];
+
+        let paths: Vec<_> = suite
+            .gallery_visible_photos()
+            .iter()
+            .map(|media| media.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![second.path().to_owned(), first.path().to_owned()]
         );
     }
 
