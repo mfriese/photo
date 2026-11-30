@@ -87,6 +87,7 @@ pub trait QueueStore: Send + Sync + 'static {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
+    LoadingQueue,
     Planning,
     LoadingModel,
     Transcribing,
@@ -227,10 +228,33 @@ fn plan(
     catalog: &Catalog,
     cancel: &AtomicBool,
     forced: &BTreeSet<LibraryFile>,
+    progress: &(dyn Fn(WorkProgress) + Sync),
 ) -> Result<Journal, String> {
+    progress(WorkProgress {
+        phase: Phase::LoadingQueue,
+        fraction: 0.,
+        finding: None,
+    });
     let mut journal = store.load_cancellable(&catalog.root, cancel)?;
-    for candidate in &catalog.sources {
+    progress(WorkProgress {
+        phase: Phase::Planning,
+        fraction: 0.,
+        finding: None,
+    });
+    let total = catalog.sources.len();
+    for (index, candidate) in catalog.sources.iter().enumerate() {
         check(cancel)?;
+        if index % 128 == 0 || index + 1 == total {
+            progress(WorkProgress {
+                phase: Phase::Planning,
+                fraction: if total == 0 {
+                    1.
+                } else {
+                    (index + 1) as f32 / total as f32
+                },
+                finding: None,
+            });
+        }
         let version = match store.version(&catalog.root, &candidate.source) {
             Ok(value) => value,
             Err(error) => {
@@ -285,12 +309,30 @@ fn plan(
         );
     }
     if catalog.complete {
+        // The inventory is large (tens of thousands of media files). Comparing every
+        // journal key with every candidate here made completion quadratic and stalled
+        // the queue after its initial 0/N status. Build a membership index once instead.
+        let current_sources: BTreeSet<_> = catalog
+            .sources
+            .iter()
+            .map(|candidate| candidate.source.clone())
+            .collect();
         journal
             .jobs
-            .retain(|source, _| catalog.sources.iter().any(|c| &c.source == source));
+            .retain(|source, _| current_sources.contains(source));
     }
     check(cancel)?;
+    progress(WorkProgress {
+        phase: Phase::Saving,
+        fraction: 0.,
+        finding: None,
+    });
     persist(store, &catalog.root, &mut journal)?;
+    progress(WorkProgress {
+        phase: Phase::Saving,
+        fraction: 1.,
+        finding: None,
+    });
     Ok(journal)
 }
 struct RunContext<'a> {
@@ -931,7 +973,11 @@ impl QueueSession {
             });
             let forced = self.forced.clone();
             let worker = std::thread::spawn(move || {
-                let result = plan(store.as_ref(), &catalog, &stop, &forced).map(|j| (j, None));
+                let report = |progress| {
+                    let _ = tx.try_send(Event::Progress(progress));
+                };
+                let result =
+                    plan(store.as_ref(), &catalog, &stop, &forced, &report).map(|j| (j, None));
                 let _ = tx.send(Event::Done(result));
             });
             self.active.as_mut().unwrap().worker = Some(worker);
@@ -1293,6 +1339,50 @@ mod tests {
         queue.forced.insert(file.source);
         queue.sync(Path::new("/other"), Vec::new(), true);
         assert!(queue.forced.is_empty());
+    }
+    #[test]
+    fn complete_plan_prunes_stale_jobs_and_reports_publication_progress() {
+        let root = Path::new("/library");
+        let store = Store::default();
+        let version = SourceVersion::new(1, "0".into()).unwrap();
+        let mut old = Journal::default();
+        for index in 0..64 {
+            let item = candidate(&format!("old-{index}.wav"));
+            old.jobs.insert(
+                item.source.clone(),
+                Job {
+                    candidate: item,
+                    version: version.clone(),
+                    state: JobState::Complete,
+                },
+            );
+        }
+        store.journals.lock().unwrap().insert(root.into(), old);
+
+        let current = candidate("current.wav");
+        let catalog = Catalog {
+            root: root.into(),
+            sources: vec![current.clone()],
+            complete: true,
+        };
+        let progress = Mutex::new(Vec::new());
+        let report = |item| progress.lock().unwrap().push(item);
+        let journal = plan(
+            &store,
+            &catalog,
+            &AtomicBool::new(false),
+            &BTreeSet::new(),
+            &report,
+        )
+        .unwrap();
+
+        assert_eq!(journal.jobs.len(), 1);
+        assert!(journal.jobs.contains_key(&current.source));
+        let progress = progress.lock().unwrap();
+        assert_eq!(progress.first().unwrap().phase, Phase::LoadingQueue);
+        assert_eq!(progress[1].phase, Phase::Planning);
+        assert_eq!(progress.last().unwrap().phase, Phase::Saving);
+        assert_eq!(progress.last().unwrap().fraction, 1.);
     }
     fn candidate(name: &str) -> Candidate {
         let source = LibraryFile::new(format!("2026/11/{name}")).unwrap();

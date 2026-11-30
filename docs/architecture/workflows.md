@@ -52,7 +52,7 @@ Kernstellen: `crates/application/src/comments.rs`, `comments/publication.rs`, `c
 1. Nach Öffnen einer Bibliothek werden Audioinventar und Dauern abgeglichen; Kommentar- und Metadatenstände werden geladen.
 2. Eine vollständige Medieninventur stellt sicher, dass keine Kandidaten durch einen unvollständigen Scan verloren gehen.
 3. Wenn Priorität und Bereitschaft es zulassen, werden GPS-Koordinaten verarbeitet und mit lokal vorbereiteten Ortsdaten abgeglichen.
-4. Nach Ende der vorgelagerten Arbeit wird die Queue geplant. Modell und Sprache werden geprüft; Audiokandidaten werden in einem Worker transkribiert.
+4. Nach Ende der vorgelagerten Arbeit wird die Queue in einem Worker geplant. Die UI zeigt den Prüf-Fortschritt und die abschließende Veröffentlichung der Aufträge getrennt; das Bereinigen veralteter Queue-Einträge verwendet einen Membership-Index für große Bestände. Modell und Sprache werden geprüft; Audiokandidaten werden in einem Worker transkribiert.
 5. Ergebnis, Fehler oder Abbruch werden in Sessionzustand und Projektionen gemeldet. Maßgebliche Transkript-/Fehlerinformationen verbleiben in den Einzelmedienquellen.
 6. Bibliothekswechsel, Pause, Stop oder Fehler steuern die Sitzungen; alte Workerresultate dürfen die neue Sitzung nicht verändern.
 

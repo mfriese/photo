@@ -5,6 +5,19 @@ use super::{
 };
 use eframe::egui;
 use photosuite_application::transcription::queue::{Indicator, Mode, Phase};
+
+fn progress_bucket(checked: usize, total: usize) -> u8 {
+    if total == 0 {
+        0
+    } else {
+        (checked.min(total).saturating_mul(20) / total).min(20) as u8
+    }
+}
+
+fn fraction_bucket(fraction: f32) -> u8 {
+    (fraction.clamp(0., 1.) * 20.).floor().min(20.) as u8
+}
+
 impl Suite {
     pub(super) fn poll_transcription_queue(&mut self, ctx: &egui::Context) {
         use photosuite_application::processing::maintenance::{Input, Maintenance};
@@ -38,31 +51,35 @@ impl Suite {
         }
         if let Some(root) = self.root.as_deref() {
             let audio_progress = self.audio_library.progress();
+            let queue_progress = self.transcription_queue.progress();
             let inventory_progress = self
                 .transcription_seen
                 .as_ref()
                 .map(|inventory| inventory.progress());
             let state = format!(
-                "audio_stage={} audio_busy={} audio_progress={}/{} inventory_busy={} inventory_progress={}/{} gps_busy={} gps_progress={}/{} queue_busy={} queue_planning={} queue_held={} queue_mode={:?} pending={}",
+                "audio_stage={} audio_busy={} audio_progress_bucket={} inventory_busy={} inventory_progress_bucket={} gps_busy={} gps_progress_bucket={} queue_busy={} queue_planning={} queue_phase={:?} queue_progress_bucket={} queue_held={} queue_mode={:?}",
                 self.audio_library
                     .stage()
                     .map_or("none", |stage| stage.label()),
                 self.audio_library.busy(),
-                audio_progress.checked,
-                audio_progress.total,
+                progress_bucket(audio_progress.checked, audio_progress.total),
                 self.transcription_seen
                     .as_ref()
                     .is_some_and(|inventory| inventory.busy()),
-                inventory_progress.map_or(0, |progress| progress.checked),
-                inventory_progress.map_or(0, |progress| progress.total),
+                inventory_progress.map_or(0, |progress| {
+                    progress_bucket(progress.checked, progress.total)
+                }),
                 self.geo_sweep.busy(),
-                self.geo_sweep.progress().checked,
-                self.geo_sweep.progress().total,
+                progress_bucket(
+                    self.geo_sweep.progress().checked,
+                    self.geo_sweep.progress().total,
+                ),
                 self.transcription_queue.busy(),
                 self.transcription_queue.planning(),
+                queue_progress.phase,
+                fraction_bucket(queue_progress.fraction),
                 self.transcription_queue.held(),
                 self.transcription_queue.mode(),
-                update.pending,
             );
             if self.diagnostics_processing_state != state {
                 crate::diagnostics::event(root, format!("processing.transition {state}"));
@@ -236,9 +253,13 @@ impl Suite {
             "Whisper-Modell noch nicht bereit"
         } else if self.transcription_queue.busy() {
             match self.transcription_queue.progress().phase {
-                Phase::Planning => "Mediendateien werden geprüft",
+                Phase::LoadingQueue => "Gespeicherte Queue wird geladen",
+                Phase::Planning => "Transkriptionsaufträge werden geplant",
                 Phase::LoadingModel => "Audio und Modell werden vorbereitet",
                 Phase::Transcribing => "Tonspur wird transkribiert",
+                Phase::Saving if self.transcription_queue.planning() => {
+                    "Geplante Aufträge werden gespeichert"
+                }
                 Phase::Saving => "Transkript wird gespeichert",
             }
         } else if failed > 0 {
@@ -706,6 +727,18 @@ fn paint(ui: &egui::Ui, response: &egui::Response, state: Indicator) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostics_progress_is_bucketed_into_five_percent_steps() {
+        assert_eq!(progress_bucket(0, 100), 0);
+        assert_eq!(progress_bucket(4, 100), 0);
+        assert_eq!(progress_bucket(5, 100), 1);
+        assert_eq!(progress_bucket(100, 100), 20);
+        assert_eq!(progress_bucket(100, 0), 0);
+        assert_eq!(fraction_bucket(0.049), 0);
+        assert_eq!(fraction_bucket(0.05), 1);
+        assert_eq!(fraction_bucket(1.0), 20);
+    }
+
     #[test]
     fn overview_keeps_all_eight_large_cards_and_transport_buttons_toggle_pause_resume() {
         let ctx = egui::Context::default();

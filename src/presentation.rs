@@ -494,8 +494,20 @@ impl eframe::App for Suite {
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.update.start");
         }
-        let diagnostics_heartbeat_due =
-            self.diagnostics_last_heartbeat.elapsed() >= std::time::Duration::from_secs(3);
+        let diagnostics_work_active = self.collection.is_loading()
+            || self.index_maintenance.busy()
+            || self.audio_library.busy()
+            || self.geo_sweep.busy()
+            || self
+                .transcription_seen
+                .as_ref()
+                .is_some_and(|sync| sync.busy())
+            || self.transcription_queue.busy()
+            || self.transcription.busy()
+            || self.comments.is_loading()
+            || self.comments.is_saving();
+        let diagnostics_heartbeat_due = diagnostics_work_active
+            && self.diagnostics_last_heartbeat.elapsed() >= std::time::Duration::from_secs(30);
         if diagnostics_heartbeat_due {
             self.diagnostics_last_heartbeat = std::time::Instant::now();
             if let Some(root) = self.root.as_deref() {
@@ -734,7 +746,11 @@ impl eframe::App for Suite {
                     } else {
                         format!("{} nicht lesbare Einträge", collection.unreadable)
                     };
-                    if let Some(root) = self.root.as_deref() {
+                    if let Some(root) = self.root.as_deref()
+                        && (collection.unreadable > 0
+                            || removed_items > 0
+                            || !self.collection.is_loading())
+                    {
                         crate::diagnostics::event(
                             root,
                             format!(

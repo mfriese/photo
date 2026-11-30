@@ -29,7 +29,7 @@ Quellbereiche: `crates/application/src/geodata.rs`, `media_geo.rs`, `geo_sweep.r
 
 ## Transkription
 
-Modellwahl und Modellvorbereitung sind globale Ressourcen. Der Queueablauf inventarisiert Kandidaten, bestimmt bei Fotokommentaren das zugehörige Foto als maßgeblichen Metadatensatz, plant Aufträge und startet lokale Inferenz, sobald Datenbestand und Prioritätsregeln es zulassen. Quelle, Version, Status und Ergebnis werden validiert; Transkripte werden im Einzelmedien-YAML gehalten und durch SQLite für Suche und Arbeitsfortschritt projiziert.
+Modellwahl und Modellvorbereitung sind globale Ressourcen. Der Queueablauf inventarisiert Kandidaten, bestimmt bei Fotokommentaren das zugehörige Foto als maßgeblichen Metadatensatz, plant Aufträge und startet lokale Inferenz, sobald Datenbestand und Prioritätsregeln es zulassen. Laden des gespeicherten Journals, Kandidatenprüfung und Veröffentlichung laufen im Worker und werden als getrennte Phasen mit Fortschritt angezeigt. Das Entfernen veralteter Journaleinträge nutzt einen vorbereiteten Membership-Index statt jeden Auftrag gegen den gesamten Kandidatenbestand zu vergleichen. Quelle, Version, Status und Ergebnis werden validiert; Transkripte werden im Einzelmedien-YAML gehalten und durch SQLite für Suche und Arbeitsfortschritt projiziert.
 
 Modelltransport, Dateisystem und native Whisper-Engine sind Adapter. Ein fehlendes oder inkompatibles Modell blockiert die Verarbeitung sichtbar, statt still nichts zu tun. Fehler, Abbruch und Retry gehören zur Queue-/Sitzungslogik.
 

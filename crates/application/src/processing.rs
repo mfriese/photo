@@ -303,12 +303,35 @@ pub fn steps(
         } else {
             waiting
         },
-        checked: inventory.map_or(0, |sync| sync.progress().checked),
-        total: inventory.map_or(0, |sync| sync.progress().total),
+        checked: if queue.planning() {
+            let (_, total, _) = queue.counts();
+            if queue.progress().phase == crate::transcription::queue::Phase::Saving {
+                total
+            } else {
+                (queue.progress().fraction.clamp(0., 1.) * total as f32).round() as usize
+            }
+        } else {
+            inventory.map_or(0, |sync| sync.progress().checked)
+        },
+        total: if queue.planning() {
+            queue.counts().1
+        } else {
+            inventory.map_or(0, |sync| sync.progress().total)
+        },
         info: if inventory.is_some_and(|sync| sync.busy()) {
             "Audio- und Videodateien für die Queue vorbereiten".into()
-        } else {
+        } else if queue.planning()
+            && queue.progress().phase == crate::transcription::queue::Phase::LoadingQueue
+        {
+            "Gespeicherte Aufträge aus SQLite laden".into()
+        } else if queue.planning()
+            && queue.progress().phase == crate::transcription::queue::Phase::Saving
+        {
+            "Geplante Aufträge in SQLite speichern".into()
+        } else if queue.planning() {
             "Dateistände und vorhandene Transkripte abgleichen".into()
+        } else {
+            "Queue für die aktuelle Bibliothek vorbereiten".into()
         },
         current: inventory.and_then(|sync| sync.progress().current.clone()),
     });

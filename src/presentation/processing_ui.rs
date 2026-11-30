@@ -198,10 +198,29 @@ pub(super) fn step(
             Step::Transcription => format!("Lokal verschriftlichen · {}", row.info),
             _ => row.info.clone(),
         };
-        ui.add(
-            egui::Label::new(egui::RichText::new(&detail).small().color(theme::MUTED)).truncate(),
-        )
-        .on_hover_text(&detail);
+        if row.step == Step::Transcription && row.info.contains(" · ") {
+            // Keep each bullet and its caption in the same no-wrap label. The wrapped
+            // row can move complete items to the next line without stranding a bullet.
+            ui.horizontal_wrapped(|ui| {
+                for item in row.info.split(" · ") {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("• {item}"))
+                                .small()
+                                .color(theme::MUTED),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(item);
+                }
+            });
+        } else {
+            ui.add(
+                egui::Label::new(egui::RichText::new(&detail).small().color(theme::MUTED))
+                    .truncate(),
+            )
+            .on_hover_text(&detail);
+        }
         if let Some(path) = &row.current {
             file(
                 ui,
@@ -590,5 +609,32 @@ mod step_tests {
                 .unwrap();
             assert!(detail.visual_bounding_rect().top() >= progress.bottom());
         }
+    }
+    #[test]
+    fn transcription_summary_bullets_stay_with_their_text() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let row = StepStatus {
+            info: "0 fertig · 50 offen · 0 Fehler".into(),
+            ..row(StepState::Active)
+        };
+        let output = frame(&ctx, &row, "library-a", vec![]);
+        let items = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("• ") => {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(items, ["• 0 fertig", "• 50 offen", "• 0 Fehler"]);
+        assert!(output.shapes.iter().all(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("• ") => {
+                text.galley.rows.len() == 1
+            }
+            _ => true,
+        }));
     }
 }
