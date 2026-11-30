@@ -329,6 +329,8 @@ impl super::Suite {
             && self.audio_header.gallery_photo_paths.is_some())
         .then_some(self.audio_header.gallery_items_len);
         if let Some(start) = append_from {
+            let _operation =
+                crate::diagnostics::operation(root, "audio_header.gallery_projection_append");
             let added: Vec<_> = self
                 .items
                 .iter()
@@ -358,6 +360,9 @@ impl super::Suite {
             self.audio_header.gallery_items_len = self.items.len();
             self.audio_header.gallery_simple_projection = simple_projection;
         } else if projection_changed {
+            let _operation =
+                crate::diagnostics::operation(root, "audio_header.gallery_projection_rebuild");
+            crate::diagnostics::ui_checkpoint(root, "ui.audio_header.gallery_projection");
             let visible_photos: Vec<_> = visible
                 .into_iter()
                 .flatten()
@@ -382,6 +387,7 @@ impl super::Suite {
             self.audio_header.gallery_items_len = self.items.len();
             self.audio_header.gallery_simple_projection = simple_projection;
             self.audio_header.gallery_root = Some(root.clone());
+            crate::diagnostics::ui_checkpoint(root, "ui.audio_header.gallery_projection_ready");
         } else if visible.is_none() {
             self.audio_header.gallery_root = None;
             self.audio_header.gallery_visible_indices = None;
@@ -405,6 +411,9 @@ impl super::Suite {
             visible.map(|_| &self.audio_header.gallery_comment_audio),
         );
         if changed || self.audio_header.followed_scope.as_deref() != Some(group) {
+            let _operation =
+                crate::diagnostics::operation(root, "audio_header.playback_projection");
+            crate::diagnostics::ui_checkpoint(root, "ui.audio_header.playback_projection");
             self.audio_header.followed_scope = Some(group.to_owned());
             let playback_items = if visible.is_some() {
                 photosuite_application::diary::gallery_items_for_photos(
@@ -509,17 +518,28 @@ impl super::Suite {
         let Some(paths) = &self.audio_header.gallery_photo_paths else {
             return Vec::new();
         };
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.audio_header.resolve_photo_paths");
+        }
+        let _operation = self
+            .root
+            .as_deref()
+            .map(|root| crate::diagnostics::operation(root, "audio_header.resolve_photo_paths"));
         let by_path: std::collections::HashMap<_, _> = self
             .items
             .iter()
             .filter(|media| media.is_photo())
             .map(|media| (media.path(), media))
             .collect();
-        paths
+        let photos = paths
             .iter()
             .filter_map(|path| by_path.get(path.as_path()).copied())
             .cloned()
-            .collect()
+            .collect();
+        if let Some(root) = self.root.as_deref() {
+            crate::diagnostics::ui_checkpoint(root, "ui.audio_header.photo_paths_resolved");
+        }
+        photos
     }
     pub(super) fn compact_photo_audio(
         &mut self,
@@ -736,6 +756,7 @@ impl super::Suite {
                 self.items.clone()
             };
         };
+        let _operation = crate::diagnostics::operation(root, "audio_header.build_playback_items");
         let visible_photos = self.gallery_visible_photos();
         photosuite_application::diary::gallery_items_for_photos(
             audio_items,
