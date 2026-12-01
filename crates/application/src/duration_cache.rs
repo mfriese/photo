@@ -31,7 +31,57 @@ pub trait DurationCache: Send + Sync {
     ) -> Result<BTreeMap<PathBuf, Fingerprint>, String>;
     fn save(&self, group: &Path, snapshot: &Snapshot) -> Result<(), String>;
 }
-/// Publish display hints first, then reconcile missing/changed entries and the daily full check.
+fn day_number(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 8 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let year = value[..4].parse::<i64>().ok()?;
+    let month = value[4..6].parse::<u32>().ok()?;
+    let day = value[6..8].parse::<u32>().ok()?;
+    if year < 1 || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day == 0 || day > days_in_month[(month - 1) as usize] {
+        return None;
+    }
+    let prior_year = year - 1;
+    let mut total = prior_year * 365 + prior_year / 4 - prior_year / 100 + prior_year / 400;
+    total += days_in_month[..(month - 1) as usize]
+        .iter()
+        .map(|days| i64::from(*days))
+        .sum::<i64>();
+    Some(total + i64::from(day))
+}
+
+/// A full verification is due after seven days; malformed dates trigger a safe recheck.
+fn full_verification_due(last: Option<&str>, today: &str) -> bool {
+    let Some(last) = last.and_then(day_number) else {
+        return true;
+    };
+    let Some(today) = day_number(today) else {
+        return true;
+    };
+    let elapsed = today - last;
+    !(0..7).contains(&elapsed)
+}
+
+/// Publish display hints first, then reconcile missing/changed entries and the weekly full check.
 /// A failed or cancelled verification never advances the full-verification date.
 pub fn reconcile(
     store: &dyn DurationCache,
@@ -70,7 +120,7 @@ pub fn reconcile_loaded_reporting(
         return Ok(Vec::new());
     }
     snapshot.files = store.inventory(group, cancel)?;
-    let full = snapshot.last_full_verified.as_ref() != Some(&snapshot.today);
+    let full = full_verification_due(snapshot.last_full_verified.as_deref(), &snapshot.today);
     let mut errors = Vec::new();
     let mut ordered = snapshot.files.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|(path, fingerprint)| {
@@ -222,7 +272,7 @@ mod tests {
         assert_eq!(s.last_full_verified.as_deref(), Some("20261115"));
     }
     #[test]
-    fn previous_day_rechecks_every_present_file_prunes_stale_entries_and_records_full_success() {
+    fn previous_day_only_rechecks_changed_files_and_keeps_stale_entries_until_weekly_sweep() {
         let store = Store {
             full: Some("20261114".into()),
             saves: Mutex::default(),
@@ -239,16 +289,16 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls, [PathBuf::from("changed"), PathBuf::from("new")]);
         let saves = store.saves.lock().unwrap();
         let s = &saves[0];
-        assert!(!s.entries.contains_key(Path::new("gone")));
-        assert_eq!(s.last_full_verified.as_deref(), Some("20261115"));
+        assert!(s.entries.contains_key(Path::new("gone")));
+        assert_eq!(s.last_full_verified.as_deref(), Some("20261114"));
     }
     #[test]
     fn failed_verification_does_not_claim_full_success_and_cancellation_never_publishes() {
         let store = Store {
-            full: Some("20261114".into()),
+            full: Some("20261108".into()),
             saves: Mutex::default(),
         };
         assert!(
@@ -263,7 +313,7 @@ mod tests {
         );
         assert_eq!(
             store.saves.lock().unwrap()[0].last_full_verified.as_deref(),
-            Some("20261114")
+            Some("20261108")
         );
         store.saves.lock().unwrap().clear();
         let stop = AtomicBool::new(false);
@@ -279,5 +329,14 @@ mod tests {
         )
         .unwrap();
         assert!(store.saves.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn full_verification_waits_seven_days_but_runs_on_the_seventh_day() {
+        assert!(!full_verification_due(Some("20261114"), "20261115"));
+        assert!(!full_verification_due(Some("20261108"), "20261114"));
+        assert!(full_verification_due(Some("20261108"), "20261115"));
+        assert!(full_verification_due(Some("20261201"), "20261115"));
+        assert!(full_verification_due(Some("not-a-date"), "20261115"));
     }
 }

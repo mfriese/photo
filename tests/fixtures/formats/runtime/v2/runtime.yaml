@@ -1,0 +1,9 @@
+version: 2
+transcription:
+  mode: paused
+maintenance:
+  last_step: audio_durations
+  state: completed
+  started_at: "2026-11-30T08:00:00Z"
+  finished_at: "2026-11-30T08:00:12Z"
+  number_of_files: 512

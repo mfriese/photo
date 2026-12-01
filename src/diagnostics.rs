@@ -214,7 +214,6 @@ pub(crate) fn flush() {
 pub(crate) fn operation(root: &Path, name: impl Into<String>) -> Operation {
     let name = name.into();
     let previous = OPERATION.with(|active| active.replace(Some((root.to_owned(), name.clone()))));
-    event(root, format!("phase.start name={name}"));
     Operation {
         root: root.to_owned(),
         name,
@@ -236,14 +235,13 @@ pub(crate) struct Operation {
 
 impl Drop for Operation {
     fn drop(&mut self) {
-        event(
-            &self.root,
-            format!(
-                "phase.end name={} elapsed_ms={}",
-                self.name,
-                self.started.elapsed().as_millis()
-            ),
-        );
+        let elapsed_ms = self.started.elapsed().as_millis();
+        if elapsed_ms >= 1_000 {
+            event(
+                &self.root,
+                format!("phase.slow name={} elapsed_ms={elapsed_ms}", self.name),
+            );
+        }
         OPERATION.with(|active| {
             active.replace(self.previous.take());
         });

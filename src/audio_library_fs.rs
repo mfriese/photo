@@ -290,11 +290,20 @@ impl Repository for AudioLibrary {
                 };
                 let paths = files.keys().cloned().collect::<Vec<_>>();
                 let total = paths.len();
+                let groups = cache.groups(&paths);
+                let group_total = groups.len();
+                let run_started = std::time::Instant::now();
+                crate::diagnostics::event(
+                    root,
+                    format!("audio.durations.begin files={total} years={group_total}"),
+                );
                 let mut checked = 0;
+                let mut slow_probe_events = 0;
                 let mut errors = Vec::new();
-                for group in cache.groups(&paths) {
+                for group in groups {
                     check(stop)?;
                     let snapshot = cache.load(&group, stop)?;
+                    let cached_entries = snapshot.entries.len();
                     let group_started = std::time::Instant::now();
                     let group_checked_before = checked;
                     let result = photosuite_application::duration_cache::reconcile_loaded_reporting(
@@ -312,24 +321,77 @@ impl Repository for AudioLibrary {
                                 total,
                                 current: Some(path.into()),
                             });
-                            let probe = self.audio.probe(path)?;
+                            let probe_started = std::time::Instant::now();
+                            let probe_result = self.audio.probe(path);
+                            let probe_elapsed = probe_started.elapsed();
+                            if probe_elapsed >= std::time::Duration::from_secs(5)
+                                && slow_probe_events < 10
+                            {
+                                slow_probe_events += 1;
+                                let year = group
+                                    .file_name()
+                                    .and_then(|value| value.to_str())
+                                    .unwrap_or("unknown");
+                                let category = path
+                                    .parent()
+                                    .and_then(Path::file_name)
+                                    .and_then(|value| value.to_str())
+                                    .unwrap_or("unknown");
+                                crate::diagnostics::event(
+                                    root,
+                                    format!(
+                                        "audio.duration_probe.slow year={year} category={category} elapsed_ms={}",
+                                        probe_elapsed.as_millis()
+                                    ),
+                                );
+                            }
+                            let probe = probe_result?;
                             if !probe.audio_only {
                                 return Err("Keine reine Audiodatei".into());
                             }
                             Ok(probe.duration)
                         },
                     );
-                    errors.extend(result?);
-                    crate::diagnostics::event(
-                        root,
-                        format!(
-                            "audio.duration_group complete={} total={} entries={} elapsed_ms={}",
-                            checked,
-                            total,
-                            checked - group_checked_before,
-                            group_started.elapsed().as_millis()
-                        ),
-                    );
+                    let group_elapsed = group_started.elapsed();
+                    match result {
+                        Ok(group_errors) => {
+                            let group_error_count = group_errors.len();
+                            errors.extend(group_errors);
+                            if group_elapsed >= std::time::Duration::from_secs(5)
+                                || group_error_count > 0
+                            {
+                                let year = group
+                                    .file_name()
+                                    .and_then(|value| value.to_str())
+                                    .unwrap_or("unknown");
+                                crate::diagnostics::event(
+                                    root,
+                                    format!(
+                                        "audio.duration_group year={year} cached={} probed={} errors={} elapsed_ms={}",
+                                        cached_entries,
+                                        checked - group_checked_before,
+                                        group_error_count,
+                                        group_elapsed.as_millis()
+                                    ),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            let year = group
+                                .file_name()
+                                .and_then(|value| value.to_str())
+                                .unwrap_or("unknown");
+                            crate::diagnostics::event(
+                                root,
+                                format!(
+                                    "audio.duration_group.failed year={year} probed={} elapsed_ms={}",
+                                    checked - group_checked_before,
+                                    group_elapsed.as_millis()
+                                ),
+                            );
+                            return Err(error);
+                        }
+                    }
                 }
                 check(stop)?;
                 progress(Progress {
@@ -338,11 +400,20 @@ impl Repository for AudioLibrary {
                     current: None,
                 });
                 // Individual measurement failures do not prevent GPS/transcription. Report them.
+                let measurement_errors = errors.len();
                 *self
                     .issues
                     .lock()
                     .map_err(|_| "Audiowarnungen unterbrochen")? =
                     Some((root.into(), errors.into_iter().take(16).collect()));
+                crate::diagnostics::event(
+                    root,
+                    format!(
+                        "audio.durations.complete files={total} probed={checked} reused={} errors={measurement_errors} slow_probes_logged={slow_probe_events} elapsed_ms={}",
+                        total.saturating_sub(checked),
+                        run_started.elapsed().as_millis()
+                    ),
+                );
             }
             Stage::Metadata => {
                 if let Some(tags) = &self.tags {

@@ -546,7 +546,6 @@ impl eframe::App for Suite {
                         queue_progress.fraction,
                     ),
                 );
-                crate::diagnostics::event(root, "ui.update.begin");
             }
         }
         if let Some(root) = self.root.as_deref() {
@@ -779,7 +778,7 @@ impl eframe::App for Suite {
             self.remember_after_scan = false;
         }
         let collection_poll_ms = collection_poll_started.elapsed().as_millis();
-        if collection_poll_ms >= 50
+        if collection_poll_ms >= 500
             && let Some(root) = self.root.as_deref()
         {
             crate::diagnostics::event(
@@ -787,18 +786,12 @@ impl eframe::App for Suite {
                 format!("ui.collection_poll.slow elapsed_ms={collection_poll_ms}"),
             );
         }
-        if diagnostics_heartbeat_due && let Some(root) = self.root.as_deref() {
-            crate::diagnostics::event(root, "ui.processing_tick.begin");
-        }
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.processing.maintenance");
         }
         self.poll_transcription_queue(ctx);
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.processing.complete");
-        }
-        if diagnostics_heartbeat_due && let Some(root) = self.root.as_deref() {
-            crate::diagnostics::event(root, "ui.processing_tick.end");
         }
         if self.collection.is_loading() {
             let progress = self.collection.progress();
@@ -894,10 +887,7 @@ impl eframe::App for Suite {
         }
         self.shortcut_overlay(ctx);
         let frame_ms = frame_started.elapsed().as_millis();
-        if diagnostics_heartbeat_due && let Some(root) = self.root.as_deref() {
-            crate::diagnostics::event(root, format!("ui.update.end elapsed_ms={frame_ms}"));
-        }
-        if frame_ms >= 100
+        if frame_ms >= 500
             && let Some(root) = self.root.as_deref()
         {
             crate::diagnostics::event(root, format!("ui.frame.slow elapsed_ms={frame_ms}"));

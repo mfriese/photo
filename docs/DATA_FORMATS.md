@@ -8,7 +8,7 @@ Stand der ersten eingefrorenen Basis: 22. November 2026. Diese Zusage beginnt be
 | --- | --- | --- | --- |
 | Medien-YAML | 3 | Tags, Kommentar-UUID/Audiopfad, Datumskorrektur, Transkript mit Segmenten und Quellenstand, Fehlermarker | `tests/fixtures/formats/media/v3/` |
 | Bibliothekseinstellungen | 1 | Einstellungen und Tastenkürzel | `tests/fixtures/formats/settings/v1/` |
-| Betriebszustand | 1 | Transkriptionsmodus running/paused/stopped | `tests/fixtures/formats/runtime/v1/` |
+| Betriebszustand | 2 (Upgrade aus 1) | Transkriptionsmodus plus typisierter Wartungsplan mit festem Task-Katalog und letztem Laufzustand | `tests/fixtures/formats/runtime/v1/`, `tests/fixtures/formats/runtime/v2/` |
 | Lokaler Bibliotheks-Locator | 1 | letzte Bibliothek, optionale Historie | `tests/fixtures/formats/locator/v1/` |
 | Globale Transkriptionseinstellungen | 1 | Modell und Sprache | `tests/fixtures/formats/transcription/v1/` |
 | Globale Geodateneinstellungen | 1 | Aktivierung und optionale SHA-256 | `tests/fixtures/formats/geodata/v1/` |
@@ -18,7 +18,7 @@ Originalmedien werden durch Formatupgrades niemals verändert. SQLite und herunt
 
 ## Unveränderliche Historie und Prüfungen
 
-Die Fixtures sind synthetisch, enthalten keine echten Bibliotheksdaten und werden ausschließlich in temporäre Verzeichnisse kopiert. `baseline-2026-11-22.json` versiegelt die Referenzbytes mit SHA-256. Bestehende versionierte Fixtures und bestehende Baseline-Manifeste niemals ersetzen, normalisieren oder nach einem fehlschlagenden Test neu erzeugen. Zusätzliche Fälle sind erlaubt, bestehende müssen erhalten bleiben. Für neue Versionen neue Verzeichnisse und zusätzliche Manifeste anlegen.
+Die Fixtures sind synthetisch, enthalten keine echten Bibliotheksdaten und werden ausschließlich in temporäre Verzeichnisse kopiert. Jedes `baseline-*.json` versiegelt die jeweils neu eingeführten Referenzbytes mit SHA-256. Bestehende versionierte Fixtures und bestehende Baseline-Manifeste niemals ersetzen, normalisieren oder nach einem fehlschlagenden Test neu erzeugen. Zusätzliche Fälle sind erlaubt, bestehende müssen erhalten bleiben. Für neue Versionen neue Verzeichnisse und zusätzliche Manifeste anlegen.
 
 `make check-formats` prüft die versiegelten Bytes und führt die `frozen_`-Kompatibilitätstests aus. Diese Tests gehören auch zur normalen Rust-Suite. Sie verwenden Produktionsleser; Medien, Settings und Runtime werden zusätzlich semantisch nach erneutem Schreiben verglichen. XML-/YAML-Whitespace ist kein Formatvertrag, die Referenzdateien selbst bleiben dennoch bytegenau unverändert. Bestehende Fehler-, Revisions-, Symlink- und Wiederaufbautests bleiben verbindlich.
 
@@ -30,7 +30,11 @@ Die Fixtures sind synthetisch, enthalten keine echten Bibliotheksdaten und werde
 4. Vor Freigabe einen expliziten, versionierten Upgradeplan dokumentieren: Quell-/Zielversion, Defaults, Validierung, Konfliktbehandlung, Platzbedarf, Sicherung, Abbruch und Wiederaufnahme. Erst validieren und sichern, dann atomar und revisionsgeprüft veröffentlichen; Index erst anschließend aktualisieren. Ein Fehler darf den letzten gültigen Stand nicht zerstören.
 5. Historische Fixtures müssen dauerhaft über den unterstützten Upgradepfad lesbar bleiben. Downgrades sind nicht zugesagt: ältere Programme müssen neuere Daten sicher ablehnen. Kein Upgradepfad ohne Tests und keinen Versionswechsel ohne neue Fixtures freigeben.
 
-Aktuell existiert kein Formatwechsel und daher keine künstliche Migration. Der heutige Leser bildet den Identitätspfad der ersten Basis. Die erste neue Formatversion muss vor ihrer Freigabe den ersten echten Upgrader ergänzen. Globale Preference-Fixtures prüfen derzeit Lesen und Quellschutz; ihre Schreib-/Upgradepfade müssen bei der ersten Formatänderung zusätzlich mit historischen Fixtures abgesichert werden.
+### Betriebszustand runtime.yaml: Version 1 → 2
+
+Version 2 ergänzt `maintenance` und erhält `transcription.mode` unverändert. Beim Lesen von Version 1 wird der Wartungsstand als noch nicht begonnen interpretiert; die erste fest definierte Wartungsaufgabe ist damit der nächste Schritt. Die Migration erfolgt beim nächsten Speichern über denselben revisionsgeprüften atomaren Schreibpfad. Lesen allein verändert die Quelldatei nicht. Unbekannte Versionen oder Felder werden abgelehnt und erhalten.
+
+Der Wartungsplan enthält ausschließlich den zuletzt begonnenen Schritt, Zustand (`running`, `completed` oder `failed`), Beginn, Ende und die geprüfte Dateianzahl. Bei `running` nach einem Neustart wird derselbe Schritt wieder aufgenommen. `completed`/`failed` lassen den festen Katalog zum Folgeschritt weitergehen. Zeitpunkte werden in UTC gespeichert. Die feste Reihenfolge ist im Application-Code versioniert; bestehende Task-Schlüssel werden nicht umbenannt oder umgedeutet. V1 und V2 Fixtures bleiben dauerhaft erhalten; `baseline-2026-11-22.json` bleibt unverändert und V2 wird durch ein eigenes Baseline-Manifest versiegelt.
 
 ## SQLite nach einer Quellformatmigration
 

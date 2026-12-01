@@ -183,9 +183,9 @@ impl Database {
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     let waited = lock_started.elapsed();
-                    if waited >= Duration::from_millis(250)
+                    if waited >= Duration::from_secs(1)
                         && last_wait_report.is_none_or(|last: std::time::Instant| {
-                            last.elapsed() >= Duration::from_secs(2)
+                            last.elapsed() >= Duration::from_secs(5)
                         })
                     {
                         let operation = crate::diagnostics::current_operation()
@@ -205,20 +205,16 @@ impl Database {
             }
         };
         let lock_wait_ms = lock_started.elapsed().as_millis();
-        if lock_wait_ms >= 50 {
+        if lock_wait_ms >= 500 {
             crate::diagnostics::event(
                 root,
                 format!("database.access_lock.acquired waited_ms={lock_wait_ms}"),
             );
         }
         let transaction_started = std::time::Instant::now();
-        let operation = crate::diagnostics::current_operation().map(|(_, name)| name);
-        if let Some(operation) = &operation {
-            crate::diagnostics::event(
-                root,
-                format!("database.transaction.begin operation={operation}"),
-            );
-        }
+        let operation = crate::diagnostics::current_operation()
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| "unscoped".into());
         let transaction_result = (|| {
             let path = crate::metadata_fs::library_path(root, FILE, true)?;
             crate::metadata_fs::check_file(&path)?;
@@ -300,22 +296,19 @@ impl Database {
             tx.commit().map_err(|e| e.to_string())?;
             Ok(result)
         })();
-        if let Some(operation) = operation {
-            let elapsed_ms = transaction_started.elapsed().as_millis();
-            match &transaction_result {
-                Ok(_) => crate::diagnostics::event(
-                    root,
-                    format!(
-                        "database.transaction.complete operation={operation} elapsed_ms={elapsed_ms}"
-                    ),
+        let elapsed_ms = transaction_started.elapsed().as_millis();
+        match &transaction_result {
+            Ok(_) if elapsed_ms >= 500 => crate::diagnostics::event(
+                root,
+                format!("database.transaction.slow operation={operation} elapsed_ms={elapsed_ms}"),
+            ),
+            Ok(_) => {}
+            Err(error) => crate::diagnostics::event(
+                root,
+                format!(
+                    "database.transaction.failed operation={operation} elapsed_ms={elapsed_ms} error={error}"
                 ),
-                Err(error) => crate::diagnostics::event(
-                    root,
-                    format!(
-                        "database.transaction.failed operation={operation} elapsed_ms={elapsed_ms} error={error}"
-                    ),
-                ),
-            }
+            ),
         }
         transaction_result
     }
