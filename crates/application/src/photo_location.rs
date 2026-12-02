@@ -2,7 +2,7 @@
 use crate::{
     domain::{geo::Coordinates, tags::LibraryFile},
     geodata::{Bounds, Place, PlaceIndex, Store},
-    media_geo::{Position, Repository, ResolvedPlace, Snapshot},
+    media_geo::{PlaceUpdate, Position, Repository, ResolvedPlace, Snapshot},
 };
 use std::{
     path::{Path, PathBuf},
@@ -127,6 +127,43 @@ impl<'a> PreparedSearch<'a> {
             hash,
         }))
     }
+    pub fn dataset(&self) -> &str {
+        &self.hash
+    }
+
+    pub(crate) fn update(
+        &self,
+        photo: &LibraryFile,
+        snapshot: &Snapshot,
+        stop: &AtomicBool,
+    ) -> Result<Option<PlaceUpdate>, String> {
+        check(stop)?;
+        let Position::Present(coordinates) = snapshot.position else {
+            return Ok(None);
+        };
+        if snapshot.place_dataset.as_deref() == Some(self.dataset())
+            || snapshot
+                .resolved
+                .as_ref()
+                .is_some_and(|place| place.dataset_sha256 == self.hash)
+        {
+            return Ok(None);
+        }
+        let resolved = nearest(self.index, &self.database, coordinates, stop)?.map(
+            |(place, distance_meters)| ResolvedPlace {
+                place,
+                distance_meters,
+                dataset_sha256: self.hash.clone(),
+            },
+        );
+        Ok(Some(PlaceUpdate {
+            photo: photo.clone(),
+            fingerprint: snapshot.fingerprint.clone(),
+            dataset: self.hash.clone(),
+            resolved,
+        }))
+    }
+
     pub fn resolve(
         &self,
         source: &dyn Repository,
@@ -135,32 +172,20 @@ impl<'a> PreparedSearch<'a> {
         snapshot: &Snapshot,
         stop: &AtomicBool,
     ) -> Result<Option<ResolvedPlace>, String> {
-        check(stop)?;
-        let coordinates = match &snapshot.position {
-            Position::Missing => return Ok(None),
-            Position::Invalid(error) => return Err(error.clone()),
-            Position::Present(point) => *point,
-        };
-        if let Some(cached) = snapshot
-            .resolved
-            .as_ref()
-            .filter(|r| r.dataset_sha256 == self.hash)
-        {
-            return Ok(Some(cached.clone()));
+        if let Position::Invalid(error) = &snapshot.position {
+            return Err(error.clone());
         }
-        let Some((place, distance_meters)) =
-            nearest(self.index, &self.database, coordinates, stop)?
-        else {
-            return Ok(None);
-        };
-        let resolved = ResolvedPlace {
-            place,
-            distance_meters,
-            dataset_sha256: self.hash.clone(),
-        };
-        check(stop)?;
-        source.save_place(root, photo, &snapshot.fingerprint, &resolved, stop)?;
-        Ok(Some(resolved))
+        if let Some(update) = self.update(photo, snapshot, stop)? {
+            check(stop)?;
+            source.save_places_batch(root, std::slice::from_ref(&update), stop)?;
+            Ok(update.resolved)
+        } else {
+            Ok(snapshot
+                .resolved
+                .as_ref()
+                .filter(|place| place.dataset_sha256 == self.hash)
+                .cloned())
+        }
     }
 }
 fn locate(
@@ -395,6 +420,7 @@ mod tests {
                 },
                 position,
                 resolved: None,
+                place_dataset: None,
             })
         }
         fn save_place(

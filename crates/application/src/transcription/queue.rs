@@ -1564,6 +1564,7 @@ mod tests {
                 },
                 position: crate::media_geo::Position::Missing,
                 resolved: None,
+                place_dataset: None,
             })
         }
         fn save_place(

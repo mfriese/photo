@@ -35,6 +35,7 @@ pub struct Snapshot {
     pub fingerprint: Fingerprint,
     pub position: Position,
     pub resolved: Option<ResolvedPlace>,
+    pub place_dataset: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdministrativeRegion {
@@ -54,6 +55,15 @@ pub struct LocatedPhoto {
 pub trait LocationIndex: Send + Sync + 'static {
     fn locations(&self, root: &Path, stop: &AtomicBool) -> Result<Vec<LocatedPhoto>, String>;
 }
+pub type PositionBatch = Vec<Result<Option<Snapshot>, String>>;
+
+pub struct PlaceUpdate {
+    pub photo: LibraryFile,
+    pub fingerprint: Fingerprint,
+    pub dataset: String,
+    pub resolved: Option<ResolvedPlace>,
+}
+
 pub trait Repository: Send + Sync + 'static {
     fn inspect(
         &self,
@@ -69,6 +79,43 @@ pub trait Repository: Send + Sync + 'static {
     ) -> Result<Option<Snapshot>, String> {
         Ok(None)
     }
+    /// One result per input. The outer error means that the batch could not be committed.
+    fn positions_batch(
+        &self,
+        root: &Path,
+        photos: &[LibraryFile],
+        cached_only: bool,
+        _retry_invalid: bool,
+        stop: &AtomicBool,
+    ) -> Result<PositionBatch, String> {
+        let mut results = Vec::with_capacity(photos.len());
+        for photo in photos {
+            if stop.load(Ordering::Relaxed) {
+                return Err("GPS-Prüfung unterbrochen".into());
+            }
+            results.push(if cached_only {
+                self.cached_position(root, photo, stop)
+            } else {
+                self.inspect(root, photo, stop).map(Some)
+            });
+        }
+        Ok(results)
+    }
+
+    fn save_places_batch(
+        &self,
+        root: &Path,
+        updates: &[PlaceUpdate],
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        for update in updates {
+            if let Some(resolved) = &update.resolved {
+                self.save_place(root, &update.photo, &update.fingerprint, resolved, stop)?;
+            }
+        }
+        Ok(())
+    }
+
     fn save_place(
         &self,
         root: &Path,
@@ -250,6 +297,7 @@ mod tests {
                 },
                 position: Position::Present(Coordinates::new(0., 0.).unwrap()),
                 resolved: None,
+                place_dataset: None,
             })
         }
         fn save_place(

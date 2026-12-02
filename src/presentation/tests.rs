@@ -2676,6 +2676,7 @@ impl photosuite_application::media_geo::Repository for UnusedAdapters {
             },
             position: photosuite_application::media_geo::Position::Missing,
             resolved: None,
+            place_dataset: None,
         })
     }
     fn save_place(

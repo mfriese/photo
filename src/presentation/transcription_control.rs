@@ -456,11 +456,28 @@ impl Suite {
             // Wake an idle open library to check UTC rollover.
             ctx.request_repaint_after(std::time::Duration::from_secs(30));
         }
+        let was_geo_complete = maintenance.geo.complete();
         let update = maintenance.advance(
             input,
             &mut self.transcription_seen,
             &mut self.audio_library_revision,
         );
+        if !was_geo_complete
+            && self.geo_sweep.complete()
+            && let Some(root) = self.root.as_deref()
+        {
+            let p = self.geo_sweep.progress();
+            crate::diagnostics::event(
+                root,
+                format!(
+                    "gps.sweep.complete checked={} found={} no_gps={} errors={}",
+                    p.checked,
+                    p.available,
+                    p.missing,
+                    p.failed + p.location_failed
+                ),
+            );
+        }
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.transcription_maintenance.report");
         }
@@ -469,10 +486,7 @@ impl Suite {
         if tick_ms >= 50
             && let Some(root) = self.root.as_deref()
         {
-            crate::diagnostics::event(
-                root,
-                format!("ui.processing_tick.slow elapsed_ms={tick_ms}"),
-            );
+            crate::diagnostics::slow_ui(root, "ui.processing_tick.slow", tick_ms);
         }
         if update.audio_changed {
             self.audio_header.draft = Default::default();
@@ -1706,6 +1720,7 @@ mod tests {
                         "Datei konnte nicht gelesen werden 日本語\n".repeat(200),
                     ),
                     resolved: None,
+                    place_dataset: None,
                 })
             }
             fn save_place(

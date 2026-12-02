@@ -557,8 +557,10 @@ impl eframe::App for Suite {
             .and_then(|p| p.database.as_ref())
             .map(|db| db.source_sha256.clone());
         if dataset != self.place_dataset {
+            if let Some(hash) = dataset.as_deref() {
+                self.geo_sweep.dataset_ready(hash);
+            }
             self.place_dataset = dataset;
-            self.geo_sweep.retry();
             self.place_filter.refresh();
         }
         if self.geodata.busy() {
@@ -656,7 +658,6 @@ impl eframe::App for Suite {
         if let Some(result) = self.collection.poll() {
             match result {
                 Ok(collection) => {
-                    let batch_items = collection.items.len();
                     let removed_items = collection.removed.len();
                     self.transcription_complete = !self.collection.is_loading()
                         && collection.unreadable == 0
@@ -702,18 +703,15 @@ impl eframe::App for Suite {
                     } else {
                         format!("{} nicht lesbare Einträge", collection.unreadable)
                     };
-                    if let Some(root) = self.root.as_deref()
-                        && (collection.unreadable > 0
-                            || removed_items > 0
-                            || !self.collection.is_loading())
+                    if !self.collection.is_loading()
+                        && let Some(root) = self.root.as_deref()
                     {
                         crate::diagnostics::event(
                             root,
                             format!(
-                                "collection.event batch_items={batch_items} total_items={} removed_items={removed_items} unreadable={} loading={} inventory_complete={}",
+                                "collection.complete total_items={} removed_items={removed_items} unreadable={} inventory_complete={}",
                                 self.items.len(),
                                 collection.unreadable,
-                                self.collection.is_loading(),
                                 self.transcription_complete,
                             ),
                         );
@@ -738,10 +736,7 @@ impl eframe::App for Suite {
         if collection_poll_ms >= 500
             && let Some(root) = self.root.as_deref()
         {
-            crate::diagnostics::event(
-                root,
-                format!("ui.collection_poll.slow elapsed_ms={collection_poll_ms}"),
-            );
+            crate::diagnostics::slow_ui(root, "ui.collection_poll.slow", collection_poll_ms);
         }
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.processing.maintenance");
@@ -847,7 +842,7 @@ impl eframe::App for Suite {
         if frame_ms >= 500
             && let Some(root) = self.root.as_deref()
         {
-            crate::diagnostics::event(root, format!("ui.frame.slow elapsed_ms={frame_ms}"));
+            crate::diagnostics::slow_ui(root, "ui.frame.slow", frame_ms);
         }
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.update.end");

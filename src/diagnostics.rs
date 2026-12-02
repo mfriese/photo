@@ -179,6 +179,28 @@ pub(crate) fn event(root: &Path, message: impl AsRef<str>) {
     }
 }
 
+/// Keep timing evidence for a slow UI path without logging every slow frame.
+pub(crate) fn slow_ui(root: &Path, event_name: &'static str, elapsed_ms: u128) {
+    thread_local! {
+        static LAST_REPORTED: std::cell::RefCell<std::collections::HashMap<&'static str, Instant>> = Default::default();
+    }
+    let report = LAST_REPORTED.with(|last| {
+        let mut last = last.borrow_mut();
+        let now = Instant::now();
+        if last
+            .get(event_name)
+            .is_some_and(|last| now.duration_since(*last).as_secs() < 30)
+        {
+            return false;
+        }
+        last.insert(event_name, now);
+        true
+    });
+    if report {
+        event(root, format!("{event_name} elapsed_ms={elapsed_ms}"));
+    }
+}
+
 /// Mark UI-thread progress without writing a line on every frame. A separate watchdog
 /// records the last known stage if an update call stops returning.
 pub(crate) fn ui_checkpoint(root: &Path, stage: &'static str) {
@@ -325,7 +347,8 @@ fn migrate_legacy_log(root: &Path, path: &Path) -> Result<(), String> {
 
 #[cfg(not(test))]
 fn compact_log(path: &Path, incoming: &[u8]) -> Result<(), String> {
-    compact_log_to_limit(path, incoming, MAX_LOG_BYTES)
+    // Reclaim headroom so the next append doesn't copy the entire log again.
+    compact_log_to_limit(path, incoming, MAX_LOG_BYTES * 9 / 10)
 }
 
 fn compact_log_to_limit(path: &Path, incoming: &[u8], limit: u64) -> Result<(), String> {

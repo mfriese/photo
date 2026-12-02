@@ -2,6 +2,7 @@
 use crate::{
     application::Services,
     audio_library::{Progress, Stage},
+    domain::tags::LibraryFile,
     runtime::{MaintenanceRunState, MaintenanceState, MaintenanceTask},
     transcription::queue::Journal,
 };
@@ -38,18 +39,30 @@ struct Status {
     progress: Progress,
 }
 
+struct GeoCheckpoint {
+    task: MaintenanceTask,
+    photos: Vec<LibraryFile>,
+    progress: crate::geo_sweep::Progress,
+}
+
+struct Finished {
+    outcome: Result<Option<Outcome>, String>,
+    checkpoint: Option<GeoCheckpoint>,
+}
+
 struct Worker {
     root: PathBuf,
     day: String,
     stale: bool,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
-    handle: JoinHandle<Result<Option<Outcome>, String>>,
+    handle: JoinHandle<Finished>,
 }
 
 #[derive(Default)]
 pub struct Rotation {
     worker: Option<Worker>,
+    geo_checkpoint: Option<GeoCheckpoint>,
     checked: Option<(PathBuf, String)>,
     pub last: Option<Outcome>,
     pub error: Option<String>,
@@ -77,6 +90,7 @@ impl Rotation {
             worker.stop.store(true, Relaxed);
         }
         self.checked = None;
+        self.geo_checkpoint = None;
         self.last = None;
         self.error = None;
     }
@@ -101,6 +115,7 @@ impl Rotation {
         let cancel = stop.clone();
         let report = status.clone();
         self.error = None;
+        let mut checkpoint = self.geo_checkpoint.take();
         self.worker = Some(Worker {
             root: root.into(),
             day,
@@ -108,12 +123,23 @@ impl Rotation {
             stop,
             status,
             handle: thread::spawn(move || {
-                run(store.as_ref(), &target, &now, &cancel, |task| {
+                let outcome = run(store.as_ref(), &target, &now, &cancel, |task| {
                     report.lock().unwrap().task = Some(task);
-                    refresh(&services, &target, task, &cancel, &|progress| {
-                        report.lock().unwrap().progress = progress;
-                    })
-                })
+                    refresh(
+                        &services,
+                        &target,
+                        task,
+                        &cancel,
+                        &mut checkpoint,
+                        &|progress| {
+                            report.lock().unwrap().progress = progress;
+                        },
+                    )
+                });
+                Finished {
+                    outcome,
+                    checkpoint,
+                }
             }),
         });
     }
@@ -129,12 +155,18 @@ impl Rotation {
         }
         let worker = self.worker.take().unwrap();
         let cancelled = worker.stop.load(Relaxed);
-        let result = worker
-            .handle
-            .join()
-            .unwrap_or_else(|_| Err("Tageswartung unerwartet beendet".into()));
+        let Finished {
+            outcome: result,
+            checkpoint,
+        } = worker.handle.join().unwrap_or_else(|_| Finished {
+            outcome: Err("Tageswartung unerwartet beendet".into()),
+            checkpoint: None,
+        });
         if !current {
             return None;
+        }
+        if cancelled && matches!(result, Ok(None)) {
+            self.geo_checkpoint = checkpoint;
         }
         if !cancelled || matches!(result, Ok(Some(_))) {
             self.checked = Some((worker.root, worker.day));
@@ -195,6 +227,7 @@ fn refresh(
     root: &Path,
     task: MaintenanceTask,
     stop: &AtomicBool,
+    checkpoint: &mut Option<GeoCheckpoint>,
     report: &(dyn Fn(Progress) + Sync),
 ) -> Outcome {
     let mut outcome = Outcome {
@@ -328,48 +361,55 @@ fn refresh(
         } else {
             None
         };
-        let total = media.iter().filter(|item| item.is_photo()).count();
-        let mut errors = 0;
-        for (index, photo) in media.iter().filter(|item| item.is_photo()).enumerate() {
-            if !services.work_priority.wait_background(stop) {
-                return Err(cancelled());
-            }
-            let relative = photo
-                .path()
-                .strip_prefix(root)
-                .ok()
-                .and_then(Path::to_str)
-                .ok_or("Ungültiger Fotopfad im Bestand")?;
-            let file = crate::domain::tags::LibraryFile::new(relative.into())?;
-            let repo = services.media_geo.as_ref();
-            let result = if let Some(search) = &search {
-                repo.cached_position(root, &file, stop)
-                    .and_then(|snapshot| {
-                        if let Some(snapshot) = snapshot {
-                            search.resolve(repo, root, &file, &snapshot, stop)?;
-                        }
-                        Ok(())
-                    })
-            } else {
-                repo.inspect(root, &file, stop)
-                    .and_then(|snapshot| match snapshot.position {
-                        crate::media_geo::Position::Invalid(error) => Err(error),
-                        _ => Ok(()),
-                    })
-            };
-            errors += usize::from(result.is_err());
-            if index % 128 == 0 || index + 1 == total {
-                report(Progress {
-                    checked: index + 1,
-                    total,
-                    current: None,
-                    phase: Default::default(),
-                });
-            }
+        let photos = media
+            .iter()
+            .filter(|item| item.is_photo())
+            .map(|photo| {
+                let relative = photo
+                    .path()
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or("Ungültiger Fotopfad im Bestand")?;
+                LibraryFile::new(relative.into())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let dataset = search.as_ref().map(|search| search.dataset());
+        if checkpoint.as_ref().is_none_or(|saved| {
+            saved.task != task
+                || saved.photos != photos
+                || saved.progress.dataset.as_deref() != dataset
+        }) {
+            *checkpoint = Some(GeoCheckpoint {
+                task,
+                photos,
+                progress: crate::geo_sweep::Progress {
+                    dataset: dataset.map(str::to_owned),
+                    ..Default::default()
+                },
+            });
         }
-        if stop.load(Relaxed) {
-            Err(cancelled())
-        } else if errors > 0 {
+        let saved = checkpoint.as_mut().expect("GPS-Zwischenstand angelegt");
+        crate::geo_sweep::Sweep {
+            root,
+            photos: &saved.photos,
+            repository: services.media_geo.as_ref(),
+            priority: &services.work_priority,
+            search: search.as_ref(),
+            cached_only: task == PlaceResolution,
+            retry_invalid: false,
+            stop,
+        }
+        .run(&mut saved.progress, |progress| {
+            report(Progress {
+                checked: progress.checked,
+                total: progress.total,
+                ..Default::default()
+            })
+        })?;
+        let errors = saved.progress.failed + saved.progress.location_failed;
+        let total = saved.photos.len();
+        if errors > 0 {
             Err(format!(
                 "{errors} von {total} Fotos konnten nicht geprüft werden"
             ))

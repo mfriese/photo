@@ -341,11 +341,22 @@ pub fn compact_group<R>(
 ) -> egui::InnerResponse<R> {
     group_with_margin(ui, egui::Margin::same(8), body)
 }
+pub const QUEUE_BUTTON_GAP: i8 = 2;
+
 pub fn queue_step_group<R>(
     ui: &mut egui::Ui,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    group_with_margin(ui, egui::Margin::symmetric(8, 2), body)
+    group_with_margin(
+        ui,
+        egui::Margin {
+            left: 8,
+            right: QUEUE_BUTTON_GAP,
+            top: QUEUE_BUTTON_GAP,
+            bottom: QUEUE_BUTTON_GAP,
+        },
+        body,
+    )
 }
 fn group_with_margin<R>(
     ui: &mut egui::Ui,

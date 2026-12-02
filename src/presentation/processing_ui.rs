@@ -127,8 +127,13 @@ fn queue_row(ui: &mut egui::Ui, row: Row<'_>) -> StepActions {
         ui.horizontal(|ui| {
             let gap = ui.spacing().item_spacing.x;
             let controls = usize::from(row.repeat.is_some()) + usize::from(row.extra.is_some());
-            let width =
-                (ui.available_width() - controls as f32 * (theme::TRANSPORT_EDGE + gap)).max(1.);
+            let button_gap = f32::from(theme::QUEUE_BUTTON_GAP);
+            let controls_width = if controls == 0 {
+                0.
+            } else {
+                gap + controls as f32 * theme::TRANSPORT_EDGE + (controls - 1) as f32 * button_gap
+            };
+            let width = (ui.available_width() - controls_width).max(1.);
             let response = ui.allocate_response(
                 egui::vec2(width, theme::TRANSPORT_EDGE),
                 egui::Sense::hover(),
@@ -186,6 +191,7 @@ fn queue_row(ui: &mut egui::Ui, row: Row<'_>) -> StepActions {
             }
             paint(state_x, state, row.color);
             response.on_hover_text(row.help);
+            ui.spacing_mut().item_spacing.x = button_gap;
             if let Some(extra) = row.extra {
                 match extra {
                     Extra::Reveal => {
@@ -376,6 +382,65 @@ pub(super) fn paged_text(ui: &mut egui::Ui, id: egui::Id, text: &str, error: boo
 mod step_tests {
     use super::*;
     use photosuite_application::processing::{Step, StepState, StepStatus};
+
+    #[test]
+    fn queue_button_gaps_match_the_top_inset() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340., 120.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    step(
+                        ui,
+                        &StepStatus {
+                            step: Step::Model,
+                            state: StepState::Complete,
+                            checked: 1,
+                            total: 1,
+                            info: String::new(),
+                            current: None,
+                        },
+                        true,
+                        false,
+                        None,
+                    );
+                });
+            },
+        );
+        let boxes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        let frame = boxes
+            .iter()
+            .find(|rect| rect.fill == theme::CANVAS && rect.stroke.color == theme::BORDER)
+            .unwrap();
+        let mut buttons: Vec<_> = boxes
+            .iter()
+            .filter(|rect| rect.rect.size() == egui::Vec2::splat(theme::TRANSPORT_EDGE))
+            .map(|rect| rect.rect)
+            .collect();
+        buttons.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let [first, last] = buttons.as_slice() else {
+            panic!("expected two queue buttons")
+        };
+        let top = first.top() - frame.rect.top() - frame.stroke.width;
+        let right = frame.rect.right() - frame.stroke.width - last.right();
+        assert!(top > 0.);
+        assert!((right - top).abs() < 0.1);
+        assert!((last.left() - first.right() - top).abs() < 0.1);
+    }
 
     #[test]
     fn step_rows_keep_counts_and_buttons_centered_and_ignore_title_clicks() {

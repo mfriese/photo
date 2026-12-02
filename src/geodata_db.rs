@@ -38,12 +38,16 @@ fn canonical(path: &Path) -> Result<std::path::PathBuf, String> {
         .map_err(|e| e.to_string())?
         .join(path.file_name().ok_or("Datenbankname fehlt")?))
 }
-fn open(path: &Path, write: bool) -> Result<Connection, String> {
+fn check_sidecars(path: &Path) -> Result<(), String> {
     for suffix in ["-journal", "-wal", "-shm"] {
         check_file(&path.with_file_name(
             format!("{}{suffix}",path.file_name().ok_or("Datenbankname fehlt")?.to_string_lossy()),
         ))?;
     }
+    Ok(())
+}
+fn open(path: &Path, write: bool) -> Result<Connection, String> {
+    check_sidecars(path)?;
     let flags = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     } else {
@@ -86,6 +90,49 @@ fn stamp(path: &Path) -> Result<Option<(u64, std::time::SystemTime, Vec<u8>)>, S
         m.modified().map_err(|e| e.to_string())?,
         header,
     )))
+}
+/// Keep the prepared search connection per worker and reopen after an index replacement.
+fn with_search_connection<T>(
+    path: &Path,
+    query: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::{cell::RefCell, path::PathBuf, time::SystemTime};
+    #[derive(PartialEq, Eq)]
+    struct Identity {
+        len: u64,
+        modified: SystemTime,
+        #[cfg(unix)]
+        file: (u64, u64),
+    }
+    thread_local! {
+        static SEARCH: RefCell<Option<(PathBuf, Identity, Connection)>> = const { RefCell::new(None) };
+    }
+    check_sidecars(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("GeoNames-Datenbank ist keine reguläre Datei".into());
+    }
+    let identity = Identity {
+        len: metadata.len(),
+        modified: metadata.modified().map_err(|e| e.to_string())?,
+        #[cfg(unix)]
+        file: {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        },
+    };
+    SEARCH.with(|search| {
+        let mut search = search.borrow_mut();
+        if search
+            .as_ref()
+            .is_none_or(|(cached_path, cached_id, _)| cached_path != path || *cached_id != identity)
+        {
+            let conn = open(path, false)?;
+            schema(&conn)?;
+            *search = Some((path.into(), identity, conn));
+        }
+        query(&search.as_ref().expect("search connection prepared").2)
+    })
 }
 const DDL:&str="
 CREATE TABLE import_info(id INTEGER PRIMARY KEY CHECK(id=1),source_url TEXT NOT NULL,source_sha256 TEXT NOT NULL,place_count INTEGER NOT NULL CHECK(place_count>0),imported_at TEXT NOT NULL) STRICT;
@@ -405,30 +452,30 @@ impl PlaceIndex for SqlitePlaces {
         visit: &mut dyn FnMut(Place),
     ) -> Result<(), String> {
         cancelled(stop)?;
-        let conn = open(database, false)?;
-        schema(&conn)?;
-        let mut stmt=conn.prepare("SELECT p.geoname_id,p.name,p.ascii_name,p.latitude,p.longitude,p.country_code,p.admin1_code FROM place_coordinates r JOIN places p ON p.geoname_id=r.geoname_id WHERE r.min_longitude<=?1 AND r.max_longitude>=?2 AND r.min_latitude<=?3 AND r.max_latitude>=?4 AND p.longitude BETWEEN ?2 AND ?1 AND p.latitude BETWEEN ?4 AND ?3").map_err(|e|e.to_string())?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![bounds.east(), bounds.west(), bounds.north(), bounds.south()],
-                |r| {
-                    Ok(Place {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        ascii_name: r.get(2)?,
-                        latitude: r.get(3)?,
-                        longitude: r.get(4)?,
-                        country_code: r.get(5)?,
-                        admin1_code: r.get(6)?,
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            cancelled(stop)?;
-            visit(row.map_err(|e| e.to_string())?);
-        }
-        Ok(())
+        with_search_connection(database, |conn| {
+            let mut stmt=conn.prepare_cached("SELECT p.geoname_id,p.name,p.ascii_name,p.latitude,p.longitude,p.country_code,p.admin1_code FROM place_coordinates r JOIN places p ON p.geoname_id=r.geoname_id WHERE r.min_longitude<=?1 AND r.max_longitude>=?2 AND r.min_latitude<=?3 AND r.max_latitude>=?4 AND p.longitude BETWEEN ?2 AND ?1 AND p.latitude BETWEEN ?4 AND ?3").map_err(|e|e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![bounds.east(), bounds.west(), bounds.north(), bounds.south()],
+                    |r| {
+                        Ok(Place {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            ascii_name: r.get(2)?,
+                            latitude: r.get(3)?,
+                            longitude: r.get(4)?,
+                            country_code: r.get(5)?,
+                            admin1_code: r.get(6)?,
+                        })
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                cancelled(stop)?;
+                visit(row.map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
     }
 }
 

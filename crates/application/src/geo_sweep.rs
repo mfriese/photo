@@ -13,6 +13,8 @@ use std::{
     },
     thread,
 };
+const PHOTO_BATCH_SIZE: usize = 10_000;
+
 #[derive(Clone, Default, Debug)]
 pub struct Progress {
     pub checked: usize,
@@ -26,10 +28,12 @@ pub struct Progress {
     pub current: Option<LibraryFile>,
     /// Bounded recent failures; the total failure count remains exact.
     pub errors: Vec<(LibraryFile, String)>,
+    pub(crate) dataset: Option<String>,
 }
 struct Worker {
     cancel: Arc<AtomicBool>,
-    handle: thread::JoinHandle<()>,
+    handle: thread::JoinHandle<(Progress, Result<(), String>)>,
+    requested_dataset: Option<String>,
     receiver: mpsc::Receiver<Progress>,
     generation: u64,
 }
@@ -37,11 +41,13 @@ pub struct Session {
     repository: Arc<dyn Repository>,
     priority: Arc<WorkPriority>,
     root: Option<PathBuf>,
-    photos: Vec<LibraryFile>,
+    photos: Arc<[LibraryFile]>,
     generation: u64,
     worker: Option<Worker>,
     progress: Progress,
     complete: bool,
+    requested_dataset: Option<String>,
+    retry_invalid: bool,
     error: String,
     places: Option<(
         Arc<dyn crate::geodata::Store>,
@@ -54,11 +60,13 @@ impl Session {
             repository,
             priority,
             root: None,
-            photos: Vec::new(),
+            photos: Arc::default(),
             generation: 0,
             worker: None,
             progress: Progress::default(),
             complete: false,
+            requested_dataset: None,
+            retry_invalid: false,
             error: String::new(),
             places: None,
         }
@@ -77,7 +85,8 @@ impl Session {
         }
         self.generation = self.generation.wrapping_add(1);
         self.root = None;
-        self.photos.clear();
+        self.photos = Arc::default();
+        self.retry_invalid = false;
         self.progress = Progress::default();
         self.complete = false;
         self.error.clear();
@@ -90,21 +99,39 @@ impl Session {
     }
     /// Accepts the sorted, unique photo list produced by the inventory preparation worker.
     pub fn sync_prepared(&mut self, root: &Path, photos: Vec<LibraryFile>) {
-        if self.root.as_deref() == Some(root) && self.photos == photos {
+        if self.root.as_deref() == Some(root) && self.photos.as_ref() == photos {
             return;
         }
         self.reset();
         self.root = Some(root.to_owned());
         self.progress.total = photos.len();
-        self.photos = photos;
+        self.photos = photos.into();
     }
     pub fn retry(&mut self) {
         if let Some(worker) = &self.worker {
             worker.cancel.store(true, Ordering::Relaxed);
         }
         self.generation = self.generation.wrapping_add(1);
+        if self.error.is_empty() {
+            self.retry_invalid = self.progress.failed > 0;
+            self.progress = Progress {
+                total: self.photos.len(),
+                ..Progress::default()
+            };
+        }
         self.complete = false;
         self.error.clear();
+    }
+    /// Settings refresh can briefly have no dataset. Only a ready, different dataset
+    /// invalidates completed work, and an active sweep can finish its current generation.
+    pub fn dataset_ready(&mut self, hash: &str) {
+        if self.requested_dataset.as_deref() == Some(hash) {
+            return;
+        }
+        self.requested_dataset = Some(hash.into());
+        if self.complete && self.progress.dataset.as_deref() != Some(hash) {
+            self.retry();
+        }
     }
     pub fn error(&self) -> &str {
         &self.error
@@ -118,7 +145,7 @@ impl Session {
     pub fn progress(&self) -> &Progress {
         &self.progress
     }
-    /// Pause cancels cooperatively. Resume reuses the durable per-photo fingerprints.
+    /// Pause at a committed batch. The worker's final value is independent of UI progress events.
     pub fn poll(&mut self, allowed: bool) {
         if let Some(worker) = &self.worker {
             if !allowed {
@@ -133,20 +160,28 @@ impl Session {
                 return;
             }
             let worker = self.worker.take().unwrap();
-            let succeeded = worker.handle.join().is_ok();
-            for progress in worker.receiver.try_iter() {
-                if worker.generation == self.generation {
-                    self.progress = progress;
+            let result = worker.handle.join();
+            if worker.generation == self.generation {
+                match result {
+                    Ok((progress, result)) => {
+                        self.progress = progress;
+                        self.progress.current = None;
+                        match result {
+                            Ok(())
+                                if self.requested_dataset != worker.requested_dataset
+                                    && self.progress.dataset != self.requested_dataset =>
+                            {
+                                self.retry()
+                            }
+                            Ok(()) => self.complete = true,
+                            Err(_) if worker.cancel.load(Ordering::Relaxed) => {}
+                            Err(error) => self.error = error,
+                        }
+                    }
+                    Err(_) => {
+                        self.error = "GPS-Prüfung unerwartet beendet; Dateien erneut prüfen".into()
+                    }
                 }
-            }
-            if worker.generation == self.generation && !succeeded {
-                self.error = "GPS-Prüfung unerwartet beendet; Dateien erneut prüfen".into();
-            }
-            if worker.generation == self.generation
-                && succeeded
-                && !worker.cancel.load(Ordering::Relaxed)
-            {
-                self.complete = self.progress.checked == self.photos.len();
             }
         }
         if !allowed || self.complete || self.root.is_none() || !self.error.is_empty() {
@@ -159,98 +194,157 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let (sender, receiver) = mpsc::sync_channel(2);
-        self.progress = Progress {
-            total: photos.len(),
-            ..Progress::default()
-        };
         let places = self.places.clone();
+        let mut progress = self.progress.clone();
+        let retry_invalid = self.retry_invalid;
         let handle = thread::spawn(move || {
-            if !priority.wait_background(&stop) {
-                return;
-            }
-            let mut progress = Progress {
-                total: photos.len(),
-                ..Progress::default()
-            };
-            let prepared = match places.as_ref() {
-                Some((store, index)) => match crate::photo_location::PreparedSearch::prepare(
-                    store.as_ref(),
-                    index.as_ref(),
-                    &stop,
-                ) {
-                    Ok(search) => search,
-                    Err(error) => {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        progress.data_warning = Some(error.chars().take(2048).collect());
-                        None
-                    }
-                },
-                None => None,
-            };
-            for photo in photos {
+            let result = (|| {
                 if !priority.wait_background(&stop) {
-                    return;
+                    return Err("GPS-Prüfung unterbrochen".into());
                 }
-                progress.current = Some(photo.clone());
-                let _ = sender.try_send(progress.clone());
-                let outcome = repo.inspect(&root, &photo, &stop);
-                if stop.load(Ordering::Relaxed) {
-                    return;
+                if photos.is_empty() {
+                    return Ok(());
                 }
-                let error = match outcome {
-                    Ok(snapshot) => match snapshot.position {
-                        Position::Present(_) => {
-                            progress.available += 1;
-                            if let Some(search) = &prepared
-                                && let Err(error) =
-                                    search.resolve(repo.as_ref(), &root, &photo, &snapshot, &stop)
-                            {
-                                if stop.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                progress.location_failed += 1;
-                                record_error(&mut progress, photo.clone(), error);
-                            }
+                let mut warning = None;
+                let search = match places.as_ref() {
+                    Some((store, index)) => match crate::photo_location::PreparedSearch::prepare(
+                        store.as_ref(),
+                        index.as_ref(),
+                        &stop,
+                    ) {
+                        Ok(search) => search,
+                        Err(error) if stop.load(Ordering::Relaxed) => return Err(error),
+                        Err(error) => {
+                            warning = Some(error.chars().take(2048).collect());
                             None
                         }
-                        Position::Missing => {
-                            progress.missing += 1;
-                            None
-                        }
-                        Position::Invalid(error) => Some(error),
                     },
-                    Err(error) => Some(error),
+                    None => None,
                 };
-                if let Some(error) = error {
-                    progress.failed += 1;
-                    record_error(&mut progress, photo, error);
+                let dataset = search.as_ref().map(|search| search.dataset().to_owned());
+                if progress.dataset != dataset {
+                    progress = Progress {
+                        total: photos.len(),
+                        dataset,
+                        ..Progress::default()
+                    };
                 }
-                progress.checked += 1;
-                let _ = sender.try_send(progress.clone());
-            }
-            progress.current = None;
-            // Bounded channel; cancellation never waits for an unpolled UI.
-            loop {
-                match sender.try_send(progress) {
-                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => break,
-                    Err(mpsc::TrySendError::Full(value)) => {
-                        progress = value;
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        thread::sleep(std::time::Duration::from_millis(5));
-                    }
+                progress.data_warning = warning;
+                Sweep {
+                    root: &root,
+                    photos: &photos,
+                    repository: repo.as_ref(),
+                    priority: &priority,
+                    search: search.as_ref(),
+                    cached_only: false,
+                    retry_invalid,
+                    stop: &stop,
                 }
-            }
+                .run(&mut progress, |value| {
+                    let _ = sender.try_send(value.clone());
+                })
+            })();
+            (progress, result)
         });
         self.worker = Some(Worker {
             cancel,
             handle,
             receiver,
             generation: self.generation,
+            requested_dataset: self.requested_dataset.clone(),
         });
+    }
+}
+
+pub(crate) struct Sweep<'a> {
+    pub root: &'a Path,
+    pub photos: &'a [LibraryFile],
+    pub repository: &'a dyn Repository,
+    pub priority: &'a WorkPriority,
+    pub search: Option<&'a crate::photo_location::PreparedSearch<'a>>,
+    pub cached_only: bool,
+    pub retry_invalid: bool,
+    pub stop: &'a AtomicBool,
+}
+
+impl Sweep<'_> {
+    pub(crate) fn run(
+        &self,
+        progress: &mut Progress,
+        mut report: impl FnMut(&Progress),
+    ) -> Result<(), String> {
+        progress.total = self.photos.len();
+        report(progress);
+        for batch in self.photos[progress.checked..].chunks(PHOTO_BATCH_SIZE) {
+            if !self.priority.wait_background(self.stop) {
+                return Err("GPS-Prüfung unterbrochen".into());
+            }
+            let mut next = progress.clone();
+            next.current = batch.first().cloned();
+            report(&next);
+            let positions = self.repository.positions_batch(
+                self.root,
+                batch,
+                self.cached_only,
+                self.retry_invalid,
+                self.stop,
+            )?;
+            if positions.len() != batch.len() {
+                return Err("GPS-Prüfung hat einen unvollständigen Batch geliefert".into());
+            }
+            let mut updates = Vec::new();
+            for (photo, result) in batch.iter().zip(positions) {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err("GPS-Prüfung unterbrochen".into());
+                }
+                let error = match result {
+                    Ok(Some(snapshot)) => {
+                        match &snapshot.position {
+                            Position::Present(_) => {
+                                next.available += 1;
+                                if let Some(search) = self.search {
+                                    match search.update(photo, &snapshot, self.stop) {
+                                    Ok(Some(update)) => updates.push(update),
+                                    Ok(None) => {}
+                                    Err(error) if crate::processing::maintenance::sqlite_contention(&error) => {
+                                        return Err(format!("Ortsauflösung unterbrochen: {error}"));
+                                    }
+                                    Err(error) => {
+                                        next.location_failed += 1;
+                                        record_error(&mut next, photo.clone(), error);
+                                    }
+                                }
+                                }
+                                None
+                            }
+                            Position::Missing => {
+                                next.missing += 1;
+                                None
+                            }
+                            Position::Invalid(error) => Some(error.clone()),
+                        }
+                    }
+                    Ok(None) => {
+                        next.missing += 1;
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = error {
+                    next.failed += 1;
+                    record_error(&mut next, photo.clone(), error);
+                }
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return Err("GPS-Prüfung unterbrochen".into());
+            }
+            self.repository
+                .save_places_batch(self.root, &updates, self.stop)?;
+            next.checked += batch.len();
+            *progress = next;
+            report(progress);
+        }
+        Ok(())
     }
 }
 fn record_error(progress: &mut Progress, photo: LibraryFile, error: String) {
@@ -282,6 +376,8 @@ mod tests {
     struct Repo {
         calls: AtomicUsize,
         block: AtomicBool,
+        block_after: AtomicUsize,
+        fail_commit: AtomicBool,
         active: AtomicUsize,
         peak: AtomicUsize,
     }
@@ -292,10 +388,13 @@ mod tests {
             photo: &LibraryFile,
             stop: &AtomicBool,
         ) -> Result<Snapshot, String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(active, Ordering::SeqCst);
-            while self.block.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+            while (self.block.load(Ordering::Relaxed)
+                || call >= self.block_after.load(Ordering::Relaxed))
+                && !stop.load(Ordering::Relaxed)
+            {
                 thread::sleep(Duration::from_millis(1));
             }
             self.active.fetch_sub(1, Ordering::SeqCst);
@@ -313,7 +412,22 @@ mod tests {
                 },
                 position,
                 resolved: None,
+                place_dataset: None,
             })
+        }
+        fn save_places_batch(
+            &self,
+            _: &Path,
+            _: &[crate::media_geo::PlaceUpdate],
+            _: &AtomicBool,
+        ) -> Result<(), String> {
+            if self.fail_commit.load(Ordering::Relaxed)
+                && self.calls.load(Ordering::Relaxed) >= 2 * PHOTO_BATCH_SIZE
+            {
+                Err("SQLite-Schreibfehler".into())
+            } else {
+                Ok(())
+            }
         }
         fn save_place(
             &self,
@@ -330,6 +444,8 @@ mod tests {
         Arc::new(Repo {
             calls: AtomicUsize::new(0),
             block: AtomicBool::new(false),
+            block_after: AtomicUsize::new(usize::MAX),
+            fail_commit: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
@@ -412,6 +528,79 @@ mod tests {
         assert_eq!(s.progress.failed, 0);
         assert_eq!(repo.peak.load(Ordering::SeqCst), 1);
     }
+    #[test]
+    fn pause_resumes_after_the_last_confirmed_batch_and_finishes_once() {
+        let repo = repo();
+        let mut session = Session::new(repo.clone(), Arc::default());
+        let total = PHOTO_BATCH_SIZE + 4;
+        let photos: Vec<_> = (0..total).map(|i| file(&format!("{i:05}.jpg"))).collect();
+        session.sync(Path::new("library"), photos.clone());
+        repo.block_after.store(PHOTO_BATCH_SIZE, Ordering::Relaxed);
+        until(&mut session, |_| {
+            repo.calls.load(Ordering::SeqCst) == PHOTO_BATCH_SIZE + 1
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.busy() {
+            session.poll(false);
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(session.progress().checked, PHOTO_BATCH_SIZE);
+        repo.block_after.store(usize::MAX, Ordering::Relaxed);
+        until(&mut session, |s| s.complete());
+        assert_eq!(session.progress().checked, photos.len());
+
+        // Repeated UI polling and publication of the same inventory must do no work.
+        session.sync(Path::new("library"), photos);
+        for _ in 0..5 {
+            session.poll(true);
+        }
+        assert_eq!(repo.calls.load(Ordering::SeqCst), total + 1);
+    }
+
+    #[test]
+    fn failed_batch_stops_until_retry_and_does_not_repeat_committed_work() {
+        let repo = repo();
+        let mut session = Session::new(repo.clone(), Arc::default());
+        session.sync(
+            Path::new("library"),
+            (0..2 * PHOTO_BATCH_SIZE)
+                .map(|i| file(&format!("{i:05}.jpg")))
+                .collect(),
+        );
+        repo.fail_commit.store(true, Ordering::Relaxed);
+        until(&mut session, |s| !s.error().is_empty());
+        assert_eq!(session.progress().checked, PHOTO_BATCH_SIZE);
+        for _ in 0..5 {
+            session.poll(true);
+        }
+        assert_eq!(repo.calls.load(Ordering::SeqCst), 2 * PHOTO_BATCH_SIZE);
+        assert!(!session.complete());
+
+        repo.fail_commit.store(false, Ordering::Relaxed);
+        session.retry();
+        until(&mut session, |s| s.complete());
+        assert_eq!(repo.calls.load(Ordering::SeqCst), 3 * PHOTO_BATCH_SIZE);
+    }
+
+    #[test]
+    fn late_pause_after_the_last_commit_does_not_discard_completion() {
+        let repo = repo();
+        let mut session = Session::new(repo.clone(), Arc::default());
+        session.sync(Path::new("library"), vec![file("only.jpg")]);
+        session.poll(true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.worker.as_ref().unwrap().handle.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        session.poll(false);
+        assert!(session.complete());
+        session.poll(true);
+        assert_eq!(repo.calls.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn errors_are_bounded_and_empty_library_finishes() {
         let repo = repo();
