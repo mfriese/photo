@@ -32,8 +32,9 @@ Nur bei UI-/Theme-/Navigationsänderungen lesen. Fachabläufe bleiben in Applica
 
 ## Verarbeitungspopup und Settings
 - Popup nur durch erneuten Klick auf Fortschrittsbutton schließen; interne Aktionen, Außenklick und Escape schließen nicht. Symbol Dokument/Spinner/Pause nach Zustand.
-- Acht großzügige Kacheln, Titel links, Zähler direkt rechts davon auch eingeklappt, Status rechts. Fertige automatisch kompakt einklappen, aktive geöffnet, Fehler sichtbar; manuelles Öffnen erhalten. Wiederholen rechts unten im geöffneten Inhalt. Beschreibung/Ressourcen klein einzeilig unter Balken mit Tooltip.
-- Reiter Übersicht/Fehler/Live-Text, kein separater Details-Reiter. Bei geringer Höhe Kachelliste scrollen, Gesamtsteuerung erreichbar: Pause↔Play, daneben Reload; Fehler-Retry gleich hoch. Lange Fehler/Texte seitenweise zugänglich, Dateiüberschriften im FIFO-Log fett.
+- Fußleiste, Tooltip und Popup zeigen dieselbe laufende Aufgabe oder den Wartegrund. Fehler bei Startdaten stehen unter Fehler und können dort erneut versucht werden.
+- Je Schritt eine kompakte Zeile. Titel und Zähler links, Status und Wiederholen rechts, alles vertikal zentriert. Zusatzaktionen bleiben in der Zeile. Details passen sich der Breite an und bleiben im Tooltip lesbar.
+- Reiter Übersicht/Fehler/Ergebnislog, kein separater Details-Reiter. Das Ergebnislog zeigt Status, Informationen, Fehler und Transkripttext mit passenden Aktionsstatus und Filtern. Es bleibt für die Sitzung vollständig und ungekürzt. Fehlertext ist nicht anklickbar; Fehlerseiten werden ausschließlich über Zurück/Weiter gewechselt. Bei geringer Höhe Kachelliste scrollen, Gesamtsteuerung erreichbar: Pause↔Play, daneben Reload; Fehler-Retry gleich hoch.
 - Settings: Allgemein, Datenbank, Transkription, Geodaten; globale Vorbereitung auch ohne Bibliothek. Speicherpfade sichtbar mit Tooltip/Finderzugang. Einheitlich eingerückte optische Gruppen.
 - Import: Quelle und Ziel nebeneinander als Gruppen, darunter kompakte gleich hohe Tags in eigener Gruppe, keine mittige Trennlinie; Duplikatsuche separat im File-Menü.
 - Bibliotheksstart wartet sichtbar auf langsame Datenträger, versucht erneut, bietet Abbrechen/andere Bibliothek und endet nach Zeitlimit leer mit „Bibliothek aktuell nicht erreichbar.“ Keine UI-blockierenden Zugriffe.

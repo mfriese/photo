@@ -18,12 +18,6 @@ pub(super) fn value(ui: &mut egui::Ui, label: &str, value: &str) {
             .on_hover_text(value);
     });
 }
-#[derive(Clone)]
-struct StepExpansion {
-    expanded: bool,
-    previous: photosuite_application::processing::StepState,
-    queued: bool,
-}
 #[derive(Default)]
 pub(super) struct StepActions {
     pub repeat: bool,
@@ -31,6 +25,14 @@ pub(super) struct StepActions {
     pub geo_settings: bool,
     pub reveal: bool,
 }
+
+#[derive(Clone, Copy)]
+enum Extra {
+    Model,
+    Places,
+    Reveal,
+}
+
 pub(super) fn step(
     ui: &mut egui::Ui,
     row: &photosuite_application::processing::StepStatus,
@@ -49,25 +51,6 @@ pub(super) fn step(
         Step::Planning => "Transkriptionsprüfung",
         Step::Transcription => "Transkription",
     };
-    let id = ui.id().with(("queue_card_expansion", row.step));
-    let mut expansion = ui
-        .data_mut(|data| data.get_temp::<StepExpansion>(id))
-        .unwrap_or(StepExpansion {
-            expanded: row.state != StepState::Complete,
-            previous: row.state,
-            queued: false,
-        });
-    if row.state == StepState::Complete && expansion.previous != StepState::Complete && !queued {
-        expansion.expanded = false;
-    }
-    if row.state == StepState::Active
-        || (queued && !expansion.queued)
-        || (expansion.previous == StepState::Complete && row.state != StepState::Complete)
-    {
-        expansion.expanded = true;
-    }
-    expansion.previous = row.state;
-    expansion.queued = queued;
     let (state, color) = if queued {
         ("Vorgemerkt", theme::ACCENT)
     } else {
@@ -80,191 +63,255 @@ pub(super) fn step(
             StepState::Error => ("Fehler", theme::DANGER),
         }
     };
-    let mut actions = StepActions::default();
-    theme::queue_step_group(ui, !expansion.expanded, |ui| {
-        let title = if row.total > 0 {
-            format!("{label}  {} / {}", row.checked, row.total)
-        } else {
-            label.into()
-        };
-        let height = if expansion.expanded {
-            theme::QUEUE_HEADER_HEIGHT
-        } else {
-            theme::QUEUE_COLLAPSED_HEADER_HEIGHT
-        };
-        let response = ui.allocate_response(
-            egui::vec2(ui.available_width(), height),
-            egui::Sense::click(),
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                format!("{title} · {state} · Ein-/Ausklappen"),
-            )
+    let extra = match row.step {
+        Step::Model => Some(Extra::Model),
+        Step::Locations => Some(Extra::Places),
+        Step::Transcription if last_result.is_some() => Some(Extra::Reveal),
+        _ => None,
+    };
+    let path = row
+        .current
+        .as_deref()
+        .map(|path| path.to_string_lossy())
+        .or_else(|| {
+            last_result
+                .filter(|_| row.step == Step::Transcription)
+                .map(|result| result.source.as_str().into())
         });
-        let center = egui::pos2(response.rect.left() + 6., response.rect.center().y);
-        let triangle = if expansion.expanded {
-            vec![
-                center + egui::vec2(-4., -2.),
-                center + egui::vec2(4., -2.),
-                center + egui::vec2(0., 3.),
-            ]
-        } else {
-            vec![
-                center + egui::vec2(-2., -4.),
-                center + egui::vec2(-2., 4.),
-                center + egui::vec2(3., 0.),
-            ]
-        };
-        ui.painter().add(egui::Shape::convex_polygon(
-            triangle,
-            theme::MUTED,
-            egui::Stroke::NONE,
-        ));
-        let status =
-            ui.painter()
-                .layout_no_wrap(state.into(), egui::FontId::proportional(13.), color);
-        let status_pos = egui::pos2(
-            response.rect.right() - status.size().x,
-            response.rect.center().y - status.size().y / 2.,
-        );
-        ui.painter().galley(status_pos, status, color);
-        let title_rect = egui::Rect::from_min_max(
-            egui::pos2(response.rect.left() + 18., response.rect.top()),
-            egui::pos2(
-                (status_pos.x - 8.).max(response.rect.left() + 19.),
-                response.rect.bottom(),
-            ),
-        );
-        let count = if row.total > 0 {
-            Some(ui.painter().layout_no_wrap(
-                format!("{} / {}", row.checked, row.total),
-                egui::FontId::proportional(13.),
-                theme::MUTED,
-            ))
-        } else {
-            None
-        };
-        let count_width = count.as_ref().map_or(0., |galley| galley.size().x + 8.);
-        let title_galley = egui::WidgetText::from(egui::RichText::new(label).strong()).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            (title_rect.width() - count_width).max(1.),
-            egui::TextStyle::Body,
-        );
-        let count_x = title_rect.left() + title_galley.size().x + 8.;
-        ui.painter().galley(
-            egui::pos2(
-                title_rect.left(),
-                title_rect.center().y - title_galley.size().y / 2.,
-            ),
-            title_galley,
-            theme::TEXT,
-        );
-        if let Some(count) = count {
-            ui.painter().galley(
-                egui::pos2(count_x, title_rect.center().y - count.size().y / 2.),
-                count,
-                theme::MUTED,
+    let count = if row.total > 0
+        || (row.step == Step::Metadata
+            && matches!(row.state, StepState::Active | StepState::Complete))
+    {
+        format!("{} / {}", row.checked, row.total)
+    } else {
+        String::new()
+    };
+    let detail = path
+        .as_deref()
+        .map(|path| path.rsplit('/').next().unwrap_or(path))
+        .unwrap_or(&row.info);
+    let detail = detail.lines().next().unwrap_or("");
+    let help = match &path {
+        Some(path) => format!("{label} · {state}\n{}\n{path}", row.info),
+        None => format!("{label} · {state}\n{}", row.info),
+    };
+    queue_row(
+        ui,
+        Row {
+            label,
+            count: &count,
+            detail,
+            help: &help,
+            state,
+            color,
+            repeat: Some(enabled),
+            extra,
+        },
+    )
+}
+
+struct Row<'a> {
+    label: &'a str,
+    count: &'a str,
+    detail: &'a str,
+    help: &'a str,
+    state: &'a str,
+    color: egui::Color32,
+    repeat: Option<bool>,
+    extra: Option<Extra>,
+}
+
+fn queue_row(ui: &mut egui::Ui, row: Row<'_>) -> StepActions {
+    let mut actions = StepActions::default();
+    theme::queue_step_group(ui, |ui| {
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let controls = usize::from(row.repeat.is_some()) + usize::from(row.extra.is_some());
+            let width =
+                (ui.available_width() - controls as f32 * (theme::TRANSPORT_EDGE + gap)).max(1.);
+            let response = ui.allocate_response(
+                egui::vec2(width, theme::TRANSPORT_EDGE),
+                egui::Sense::hover(),
             );
-        }
-        if response.clicked() && row.state != StepState::Active {
-            expansion.expanded = !expansion.expanded;
-        }
-        response
-            .on_hover_text(&title)
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if !expansion.expanded {
-            return;
-        }
-        let fraction = if row.state == StepState::Complete {
-            1.
-        } else if row.total > 0 {
-            row.checked as f32 / row.total as f32
-        } else {
-            0.
-        };
-        ui.add(
-            egui::ProgressBar::new(fraction.clamp(0., 1.))
-                .desired_height(5.)
-                .fill(color),
-        );
-        let detail = match row.step {
-            Step::Model => format!("Sprachmodell prüfen · {}", row.info),
-            Step::Locations => format!("GPS/Orte · cities500 · {}", row.info),
-            Step::AudioDurations => format!("Dauern prüfen · {}", row.info),
-            Step::Years => format!("{} · nach Bezugsdatum", row.info),
-            Step::Transcription => format!("Lokal verschriftlichen · {}", row.info),
-            _ => row.info.clone(),
-        };
-        if row.step == Step::Transcription && row.info.contains(" · ") {
-            // Keep each bullet and its caption in the same no-wrap label. The wrapped
-            // row can move complete items to the next line without stranding a bullet.
-            ui.horizontal_wrapped(|ui| {
-                for item in row.info.split(" · ") {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("• {item}"))
-                                .small()
-                                .color(theme::MUTED),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(item);
-                }
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Label,
+                    true,
+                    format!("{} {} · {}", row.label, row.count, row.state),
+                )
             });
-        } else {
-            ui.add(
-                egui::Label::new(egui::RichText::new(&detail).small().color(theme::MUTED))
-                    .truncate(),
-            )
-            .on_hover_text(&detail);
-        }
-        if let Some(path) = &row.current {
-            file(
-                ui,
-                if row.state == StepState::Active {
-                    "Aktuell"
-                } else {
-                    "Zuletzt"
-                },
-                &path.to_string_lossy(),
-            );
-        }
-        match row.step {
-            Step::Model => {
-                actions.model_settings = ui.button("Transkription …").clicked();
+            let rect = response.rect;
+            let font = egui::FontId::proportional(12.);
+            let state = ui
+                .painter()
+                .layout_no_wrap(row.state.into(), font.clone(), row.color);
+            let count = ui
+                .painter()
+                .layout_no_wrap(row.count.into(), font, theme::MUTED);
+            let state_x = rect.right() - state.size().x;
+            let text_right = state_x - gap;
+            let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            let paint = |x, galley: std::sync::Arc<egui::Galley>, color| {
+                let y = rect.center().y - galley.size().y / 2.;
+                painter.galley(egui::pos2(x, y), galley, color);
+            };
+            let count_space = if row.count.is_empty() {
+                0.
+            } else {
+                count.size().x + gap
+            };
+            let title = egui::WidgetText::from(egui::RichText::new(row.label).strong())
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    (text_right - rect.left() - count_space).max(1.),
+                    egui::TextStyle::Body,
+                );
+            let mut x = rect.left() + title.size().x + gap;
+            paint(rect.left(), title, theme::TEXT);
+            if !row.count.is_empty() {
+                let next_x = x + count.size().x + gap;
+                paint(x, count, theme::MUTED);
+                x = next_x;
             }
-            Step::Locations => {
-                actions.geo_settings = ui.button("Geodaten …").clicked();
+            if text_right - x > 30. && !row.detail.is_empty() {
+                let detail = egui::WidgetText::from(egui::RichText::new(row.detail).small())
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        text_right - x,
+                        egui::TextStyle::Small,
+                    );
+                paint(x, detail, theme::MUTED);
             }
-            Step::Transcription => {
-                if let Some(result) = last_result {
-                    file(ui, "Zuletzt abgeschlossen", result.source.as_str());
-                    actions.reveal = ui.button("Ergebnis im Finder anzeigen").clicked();
+            paint(state_x, state, row.color);
+            response.on_hover_text(row.help);
+            if let Some(extra) = row.extra {
+                match extra {
+                    Extra::Reveal => {
+                        actions.reveal = super::icons::button(
+                            ui,
+                            super::icons::Icon::Reveal,
+                            true,
+                            "Ergebnis im Finder anzeigen",
+                        )
+                        .clicked();
+                    }
+                    Extra::Model | Extra::Places => {
+                        let description = match extra {
+                            Extra::Model => "Transkriptionseinstellungen öffnen",
+                            _ => "Geodateneinstellungen öffnen",
+                        };
+                        let button = theme::transport_button(
+                            ui,
+                            true,
+                            egui::Vec2::splat(theme::TRANSPORT_EDGE),
+                            "…",
+                        );
+                        button.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, description)
+                        });
+                        let clicked = button.on_hover_text(description).clicked();
+                        actions.model_settings = clicked && matches!(extra, Extra::Model);
+                        actions.geo_settings = clicked && matches!(extra, Extra::Places);
+                    }
                 }
-                ui.small("Lokal auf diesem Mac · Ergebnisse bleiben erhalten.").on_hover_text("Während der Transkription bleibt der Mac wach; der Bildschirm darf ausgehen. Fertige Ergebnisse bleiben beim Beenden erhalten.");
             }
-            _ => {}
-        }
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), theme::TRANSPORT_EDGE),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
+            if let Some(enabled) = row.repeat {
                 actions.repeat = super::icons::button(
                     ui,
                     super::icons::Icon::Reload,
                     enabled,
-                    &format!("{label} wiederholen"),
+                    &format!("{} wiederholen", row.label),
                 )
                 .clicked();
-            },
-        );
+            }
+        });
     });
-    ui.data_mut(|data| data.insert_temp(id, expansion));
     actions
 }
+
+pub(super) fn collection(
+    ui: &mut egui::Ui,
+    progress: &photosuite_application::collection::CollectionProgress,
+) {
+    let count = if progress.partitions_total > 0 {
+        format!(
+            "{} / {}",
+            progress.partitions_completed, progress.partitions_total
+        )
+    } else {
+        String::new()
+    };
+    let detail = if progress.publishing_snapshot {
+        "SQLite-Inventar speichern".into()
+    } else if let Some(year) = &progress.current_partition {
+        format!("Jahr {year} · {} Einträge", progress.entries_inspected)
+    } else {
+        format!("{} Medien", progress.media_loaded)
+    };
+    queue_row(
+        ui,
+        Row {
+            label: "Bibliotheksbestand",
+            count: &count,
+            detail: &detail,
+            help: &detail,
+            state: "Aktiv",
+            color: theme::ACCENT,
+            repeat: None,
+            extra: None,
+        },
+    );
+}
+
+pub(super) fn rotation(
+    ui: &mut egui::Ui,
+    rotation: &photosuite_application::processing::rotation::Rotation,
+) {
+    let active = rotation.status();
+    let last = rotation.last.as_ref();
+    let task = active
+        .as_ref()
+        .map(|(task, _)| *task)
+        .or_else(|| last.map(|last| last.task));
+    let detail = task.map_or("Ein Schritt pro UTC-Tag", |task| task.label());
+    let count = if let Some((_, progress)) = &active {
+        if progress.total > 0 {
+            format!("{} / {}", progress.checked, progress.total)
+        } else if progress.checked > 0 {
+            format!("{}", progress.checked)
+        } else {
+            String::new()
+        }
+    } else {
+        last.and_then(|last| last.result.as_ref().ok())
+            .map_or_else(String::new, ToString::to_string)
+    };
+    let (state, color) = if rotation.busy() {
+        ("Aktiv", theme::ACCENT)
+    } else if rotation.error.is_some() || last.is_some_and(|last| last.result.is_err()) {
+        ("Fehler", theme::DANGER)
+    } else if last.is_some() {
+        ("Fertig", theme::LEVEL_GREEN)
+    } else {
+        ("Wartet", theme::MUTED)
+    };
+    queue_row(
+        ui,
+        Row {
+            label: "Tageswartung",
+            count: &count,
+            detail,
+            help: detail,
+            state,
+            color,
+            repeat: None,
+            extra: None,
+        },
+    );
+}
+
 // Pagination bounds even arbitrarily long error lists/text without a scroll area.
 // State is transient presentation state; no library or application data is changed.
 pub(super) fn page_selector(ui: &mut egui::Ui, salt: impl std::hash::Hash, count: usize) -> usize {
@@ -320,6 +367,7 @@ pub(super) fn paged_text(ui: &mut egui::Ui, id: egui::Id, text: &str, error: boo
         } else {
             label
         })
+        .sense(egui::Sense::hover())
         .wrap(),
     );
 }
@@ -328,313 +376,101 @@ pub(super) fn paged_text(ui: &mut egui::Ui, id: egui::Id, text: &str, error: boo
 mod step_tests {
     use super::*;
     use photosuite_application::processing::{Step, StepState, StepStatus};
-    fn row(state: StepState) -> StepStatus {
-        StepStatus {
-            step: Step::Transcription,
-            state,
-            checked: 3,
-            total: 10,
-            info: "2 fertig · 7 offen · 1 Fehler".into(),
-            current: None,
-        }
-    }
-    fn frame(
-        ctx: &egui::Context,
-        row: &StepStatus,
-        scope: &str,
-        events: Vec<egui::Event>,
-    ) -> egui::FullOutput {
-        ctx.run(
-            egui::RawInput {
-                events,
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(560., 700.),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.push_id(scope, |ui| {
-                        step(ui, row, true, false, None);
-                    });
-                });
-            },
-        )
-    }
-    fn text(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
-        output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == label => {
-                Some(text.visual_bounding_rect().center())
-            }
-            _ => None,
-        })
-    }
-    fn repeat(output: &egui::FullOutput) -> Option<egui::Rect> {
-        output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(rect) if rect.rect.size() == egui::vec2(34., 34.) => Some(rect.rect),
-            _ => None,
-        })
-    }
-    fn click(ctx: &egui::Context, row: &StepStatus, scope: &str, pos: egui::Pos2) {
-        for pressed in [true, false] {
-            let _ = frame(
-                ctx,
-                row,
-                scope,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-        }
-    }
+
     #[test]
-    fn counts_are_in_title_completed_cards_collapse_and_active_cards_stay_open() {
+    fn step_rows_keep_counts_and_buttons_centered_and_ignore_title_clicks() {
         let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let active = row(StepState::Active);
-        let output = frame(&ctx, &active, "library-a", vec![]);
-        let title = text(&output, "Transkription").unwrap();
-        assert!(text(&output, "3 / 10").unwrap().x > title.x);
-        let button = repeat(&output).unwrap();
-        assert!(button.top() > title.y + 20.);
-        assert!(button.center().x > 400.);
-        click(&ctx, &active, "library-a", title);
-        assert!(repeat(&frame(&ctx, &active, "library-a", vec![])).is_some());
-        let complete = StepStatus {
-            checked: 10,
-            state: StepState::Complete,
-            ..active.clone()
-        };
-        let output = frame(&ctx, &complete, "library-a", vec![]);
-        let title = text(&output, "Transkription").unwrap();
-        let count = text(&output, "10 / 10").unwrap();
-        assert!(count.x > title.x);
-        assert!(text(&output, "Fertig").unwrap().x > count.x);
-        assert!(repeat(&output).is_none());
-        assert!(text(&output, "Transkription").is_some());
-        click(&ctx, &complete, "library-a", title);
-        let output = frame(&ctx, &complete, "library-a", vec![]);
-        assert!(text(&output, "Transkription").is_some());
-        assert!(repeat(&output).is_some());
-        assert!(
-            repeat(&frame(&ctx, &complete, "library-a", vec![])).is_some(),
-            "manual expansion must persist"
-        );
-        assert!(
-            repeat(&frame(&ctx, &complete, "library-b", vec![])).is_none(),
-            "expansion must not leak between libraries"
-        );
-        let _ = frame(&ctx, &active, "library-a", vec![]);
-        assert!(
-            repeat(&frame(&ctx, &complete, "library-a", vec![])).is_none(),
-            "finishing a new run must collapse the card again"
-        );
-    }
-    #[test]
-    fn folded_header_keeps_counts_left_alignment_and_uses_about_two_thirds_height() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let complete = StepStatus {
-            checked: 10,
-            state: StepState::Complete,
-            ..row(StepState::Complete)
-        };
-        let output = frame(&ctx, &complete, "library-a", vec![]);
-        let title = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Transkription" => Some(text.pos),
-                _ => None,
-            })
-            .unwrap();
-        let rect = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect)
-                    if rect.fill == theme::CANVAS
-                        && rect.stroke.color == theme::BORDER
-                        && rect.rect.width() > 400. =>
-                {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert!(
-            (28. ..=32.).contains(&rect.height()),
-            "collapsed card too tall: {rect:?}"
-        );
-        assert!(
-            (title.x - rect.left() - 27.).abs() < 2.,
-            "title must stay at the left edge: {title:?} {rect:?}"
-        );
-        let other = StepStatus {
-            step: Step::Locations,
-            ..complete
-        };
-        let output = frame(&ctx, &other, "library-a", vec![]);
-        let other_title = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "GPS & Orte" => Some(text.pos),
-                _ => None,
-            })
-            .unwrap();
-        assert!(
-            (title.x - other_title.x).abs() < 0.5,
-            "different title lengths must not alter alignment"
-        );
-    }
-    #[test]
-    fn resource_settings_and_last_result_actions_live_in_the_matching_step_cards() {
-        use crate::domain::tags::LibraryFile;
-        use photosuite_application::transcription::queue::Receipt;
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let receipt = Receipt {
-            source: LibraryFile::new("2026/audio/diary/aud_20261121_120000.wav".into()).unwrap(),
-            record: LibraryFile::new("2026/audio/diary/aud_20261121_120000.wav".into()).unwrap(),
-            excerpt: "Text".into(),
-        };
-        let render = |row: &StepStatus, events| {
-            let mut actions = StepActions::default();
-            let output = ctx.run(
-                egui::RawInput {
-                    events,
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(560., 700.),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.push_id("resource-actions", |ui| {
-                            actions = step(ui, row, true, false, Some(&receipt));
-                        });
-                    });
-                },
-            );
-            (output, actions)
-        };
-        for (kind, label) in [
-            (Step::Model, "Transkription …"),
-            (Step::Locations, "Geodaten …"),
-            (Step::Transcription, "Ergebnis im Finder anzeigen"),
-        ] {
-            let row = StepStatus {
-                step: kind,
-                ..row(StepState::Active)
-            };
-            let (output, _) = render(&row, vec![]);
-            let pos = text(&output, label).unwrap();
-            let mut selected = None;
-            for pressed in [true, false] {
-                let (_, action) = render(
-                    &row,
-                    vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: Default::default(),
+        theme::install(&ctx);
+        for width in [340., 560.] {
+            for (state, status) in [
+                (StepState::Active, "Aktiv"),
+                (StepState::Complete, "Fertig"),
+                (StepState::Error, "Fehler"),
+            ] {
+                let row = StepStatus {
+                    step: Step::Transcription,
+                    state,
+                    checked: 3,
+                    total: 10,
+                    info: "Info".into(),
+                    current: None,
+                };
+                let draw = |events| {
+                    let mut repeated = false;
+                    let output = ctx.run(
+                        egui::RawInput {
+                            events,
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 120.),
+                            )),
+                            ..Default::default()
                         },
-                    ],
-                );
-                selected = Some(action);
-            }
-            let selected = selected.unwrap();
-            assert_eq!(selected.model_settings, kind == Step::Model);
-            assert_eq!(selected.geo_settings, kind == Step::Locations);
-            assert_eq!(selected.reveal, kind == Step::Transcription);
-        }
-    }
-    #[test]
-    fn model_and_place_details_are_small_single_lines_below_the_progress_bar() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        for (step_kind, info, prefix) in [
-            (
-                Step::Model,
-                "large-v3-turbo · Sprache de",
-                "Sprachmodell prüfen",
-            ),
-            (
-                Step::Locations,
-                "21 mit GPS · 4 ohne · 0 Fehler",
-                "GPS/Orte · cities500",
-            ),
-        ] {
-            let row = StepStatus {
-                step: step_kind,
-                info: info.into(),
-                ..row(StepState::Active)
-            };
-            let output = frame(&ctx, &row, "library-a", vec![]);
-            let detail = output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => Some(text),
-                    _ => None,
-                })
-                .unwrap();
-            assert!(detail.galley.text().contains(info));
-            assert_eq!(detail.galley.rows.len(), 1);
-            let button = repeat(&output).unwrap();
-            assert!(button.top() > detail.visual_bounding_rect().bottom());
-            let progress = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Rect(rect)
-                        if rect.rect.width() > 100. && rect.rect.height() < 15. =>
-                    {
-                        Some(rect.rect)
-                    }
-                    _ => None,
-                })
-                .max_by(|a, b| a.top().total_cmp(&b.top()))
-                .unwrap();
-            assert!(detail.visual_bounding_rect().top() >= progress.bottom());
-        }
-    }
-    #[test]
-    fn transcription_summary_bullets_stay_with_their_text() {
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let row = StepStatus {
-            info: "0 fertig · 50 offen · 0 Fehler".into(),
-            ..row(StepState::Active)
-        };
-        let output = frame(&ctx, &row, "library-a", vec![]);
-        let items = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text().starts_with("• ") => {
-                    Some(text.galley.text().to_owned())
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                repeated = step(ui, &row, true, false, None).repeat;
+                                ui.label("Folgezeile");
+                            });
+                        },
+                    );
+                    (output, repeated)
+                };
+                let position = |output: &egui::FullOutput, label| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| {
+                            if let egui::Shape::Text(text) = &shape.shape
+                                && text.galley.text() == label
+                            {
+                                return Some(text.pos + text.galley.size() / 2.);
+                            }
+                            None
+                        })
+                        .unwrap()
+                };
+                let (output, _) = draw(vec![]);
+                let title = position(&output, "Transkription");
+                let count = position(&output, "3 / 10");
+                let status = position(&output, status);
+                let repeat = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.rect.size() == egui::vec2(34., 34.) => {
+                            Some(rect.rect.center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(title.x < count.x && count.x < status.x && status.x < repeat.x);
+                for point in [title, count, status] {
+                    assert!((point.y - repeat.y).abs() <= 1.);
                 }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(items, ["• 0 fertig", "• 50 offen", "• 0 Fehler"]);
-        assert!(output.shapes.iter().all(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text().starts_with("• ") => {
-                text.galley.rows.len() == 1
+                let click = |pos, button| {
+                    let mut repeated = false;
+                    for pressed in [true, false] {
+                        repeated |= draw(vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ])
+                        .1;
+                    }
+                    repeated
+                };
+                assert!(!click(title, egui::PointerButton::Primary));
+                assert!(!click(title, egui::PointerButton::Secondary));
+                assert_eq!(
+                    position(&output, "Folgezeile"),
+                    position(&draw(vec![]).0, "Folgezeile")
+                );
+                assert!(click(repeat, egui::PointerButton::Primary));
             }
-            _ => true,
-        }));
+        }
     }
 }

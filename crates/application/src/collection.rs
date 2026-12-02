@@ -38,6 +38,11 @@ struct Active {
     scan_cancel: Arc<AtomicBool>,
     priority: Arc<Mutex<Priority>>,
 }
+pub struct Refresh {
+    pub years: Vec<String>,
+    pub items: Vec<Media>,
+    pub removed: Vec<PathBuf>,
+}
 pub struct Collection {
     pub root: PathBuf,
     pub items: Vec<Media>,
@@ -52,6 +57,7 @@ pub struct CollectionProgress {
     pub entries_inspected: usize,
     pub media_loaded: usize,
     pub publishing_snapshot: bool,
+    pub publication_failed: bool,
     pub cached_snapshot: bool,
     pub cache_warning: Option<String>,
 }
@@ -110,6 +116,44 @@ impl CollectionSession {
         self.cached_paths.clear();
         self.request = Some(Request { repository, root });
         self.launch();
+    }
+    /// Stream a confirmed rotation snapshot without another filesystem scan.
+    pub fn publish_refresh(&mut self, root: PathBuf, refresh: Refresh) {
+        if self.is_loading() {
+            return;
+        }
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.groups.clear();
+        self.years.clear();
+        self.unreadable = 0;
+        self.progress = CollectionProgress::default();
+        self.cached_paths = refresh.removed.into_iter().collect();
+        self.active = Some(Active {
+            root,
+            receiver,
+            cancel: cancel.clone(),
+            scan_cancel: Arc::default(),
+            priority: Arc::default(),
+        });
+        std::thread::spawn(move || {
+            let mut years = refresh.years;
+            years.sort_unstable_by(|a, b| b.cmp(a));
+            if sender.send(Event::Index(years)).is_err() {
+                return;
+            }
+            let mut items = refresh.items.into_iter();
+            loop {
+                let batch: Vec<_> = items.by_ref().take(COLLECTION_BATCH_SIZE).collect();
+                if batch.is_empty() || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if sender.send(Event::Batch(batch, 0, 0)).is_err() {
+                    return;
+                }
+            }
+            let _ = sender.send(Event::Complete);
+        });
     }
     fn launch(&mut self) {
         if self.active.is_some() {
@@ -303,6 +347,7 @@ impl CollectionSession {
                 }))
             }
             Ok(Event::CacheWarning(error)) => {
+                self.progress.publication_failed = self.progress.publishing_snapshot;
                 self.progress.cache_warning = Some(error);
                 None
             }

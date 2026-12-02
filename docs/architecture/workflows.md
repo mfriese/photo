@@ -54,7 +54,10 @@ Kernstellen: `crates/application/src/comments.rs`, `comments/publication.rs`, `c
 3. Wenn Priorität und Bereitschaft es zulassen, werden GPS-Koordinaten verarbeitet und mit lokal vorbereiteten Ortsdaten abgeglichen.
 4. Nach Ende der vorgelagerten Arbeit wird die Queue in einem Worker geplant. Die UI zeigt den Prüf-Fortschritt und die abschließende Veröffentlichung der Aufträge getrennt; das Bereinigen veralteter Queue-Einträge verwendet einen Membership-Index für große Bestände. Modell und Sprache werden geprüft; Audiokandidaten werden in einem Worker transkribiert.
 5. Ergebnis, Fehler oder Abbruch werden in Sessionzustand und Projektionen gemeldet. Maßgebliche Transkript-/Fehlerinformationen verbleiben in den Einzelmedienquellen.
-6. Bibliothekswechsel, Pause, Stop oder Fehler steuern die Sitzungen; alte Workerresultate dürfen die neue Sitzung nicht verändern.
+6. Manuelle Schrittwiederholungen bleiben in einer In-Memory-Queue und verändern nicht den persistenten Wartungsplan. Retry-Aufträge behalten ihren gespeicherten Fehlerstatus bis zum Abschluss der erneuten Verarbeitung.
+7. Bibliothekswechsel, Pause, Stop oder Fehler steuern die Sitzungen; alte Workerresultate dürfen die neue Sitzung nicht verändern.
+
+Tageswartung: Bibliotheksstatus laden → fälligen Schritt als laufend speichern → genau diese Aktualisierung ausführen → Ergebnis speichern. Manuelle Wiederholungen ändern diesen Fortschritt nicht.
 
 Kernstellen: `crates/application/src/processing.rs`, `geo_sweep.rs`, `transcription/queue.rs`, `src/presentation/processing_ui.rs`. Details: [Medienverarbeitung](../instructions/PROCESSING.md).
 

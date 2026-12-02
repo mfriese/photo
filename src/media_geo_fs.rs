@@ -74,6 +74,22 @@ impl LocationIndex for SqlitePhotoGeo {
         })
     }
 }
+impl SqlitePhotoGeo {
+    fn cached(
+        &self,
+        root: &Path,
+        photo: &LibraryFile,
+        fingerprint: &Fingerprint,
+    ) -> Result<Option<Snapshot>, String> {
+        self.database.read(root,|tx|{
+   library_db::optional(tx.query_row("SELECT status,latitude,longitude,error,place_id,place_name,place_ascii_name,place_latitude,place_longitude,country_code,admin1_code,distance_meters,dataset_sha256 FROM media_geo WHERE media_path=?1 AND source_bytes=?2 AND source_modified=?3",rusqlite::params![photo.as_str(),fingerprint.bytes,fingerprint.modified],|r|{
+    let status:String=r.get(0)?;let point=match status.as_str(){"missing"=>Position::Missing,"invalid"=>Position::Invalid(r.get(3)?),"available"=>Position::Present(Coordinates::new(r.get(1)?,r.get(2)?).map_err(library_db::invalid)?),_=>return Err(library_db::invalid("Ungültiger GPS-Cachestatus"))};
+    let resolved=if let Some(id)=r.get::<_,Option<i64>>(4)? {Some(ResolvedPlace {place:Place {id,name:r.get(5)?,ascii_name:r.get(6)?,latitude:r.get(7)?,longitude:r.get(8)?,country_code:r.get(9)?,admin1_code:r.get(10)?},distance_meters:r.get(11)?,dataset_sha256:r.get(12)?})}else{None};
+    Ok(Snapshot {fingerprint:fingerprint.clone(),position:point,resolved})
+   }))
+  })
+    }
+}
 impl Repository for SqlitePhotoGeo {
     fn inspect(
         &self,
@@ -83,13 +99,7 @@ impl Repository for SqlitePhotoGeo {
     ) -> Result<Snapshot, String> {
         cancelled(stop)?;
         let fingerprint = version(root, photo)?;
-        let cached=self.database.transaction(root,|tx|{
-   library_db::optional(tx.query_row("SELECT status,latitude,longitude,error,place_id,place_name,place_ascii_name,place_latitude,place_longitude,country_code,admin1_code,distance_meters,dataset_sha256 FROM media_geo WHERE media_path=?1 AND source_bytes=?2 AND source_modified=?3",rusqlite::params![photo.as_str(),fingerprint.bytes,fingerprint.modified],|r|{
-    let status:String=r.get(0)?;let point=match status.as_str(){"missing"=>Position::Missing,"invalid"=>Position::Invalid(r.get(3)?),"available"=>Position::Present(Coordinates::new(r.get(1)?,r.get(2)?).map_err(library_db::invalid)?),_=>return Err(library_db::invalid("Ungültiger GPS-Cachestatus"))};
-    let resolved=if let Some(id)=r.get::<_,Option<i64>>(4)? {Some(ResolvedPlace {place:Place {id,name:r.get(5)?,ascii_name:r.get(6)?,latitude:r.get(7)?,longitude:r.get(8)?,country_code:r.get(9)?,admin1_code:r.get(10)?},distance_meters:r.get(11)?,dataset_sha256:r.get(12)?})}else{None};
-    Ok(Snapshot {fingerprint:fingerprint.clone(),position:point,resolved})
-   }))
-  })?;
+        let cached = self.cached(root, photo, &fingerprint)?;
         if let Some(cached) = cached
             && !matches!(cached.position, Position::Invalid(_))
         {
@@ -118,6 +128,15 @@ impl Repository for SqlitePhotoGeo {
             position,
             resolved: None,
         })
+    }
+    fn cached_position(
+        &self,
+        root: &Path,
+        photo: &LibraryFile,
+        stop: &AtomicBool,
+    ) -> Result<Option<Snapshot>, String> {
+        cancelled(stop)?;
+        self.cached(root, photo, &version(root, photo)?)
     }
     fn save_place(
         &self,

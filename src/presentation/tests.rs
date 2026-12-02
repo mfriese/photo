@@ -169,6 +169,7 @@ pub(super) fn test_suite() -> Suite {
     let adapters = Arc::new(UnusedAdapters);
     Suite {
         processing_repeats: Default::default(),
+        maintenance_rotation: Default::default(),
         transcription_queue: photosuite_application::transcription::queue::QueueSession::new(
             adapters.clone(),
             adapters.clone(),
@@ -247,6 +248,7 @@ pub(super) fn test_suite() -> Suite {
         preferences_error: String::new(),
         options_open: false,
         services: crate::application::Services {
+            maintenance_state: None,
             date_corrections: None,
             audio_library: None,
             transcription_engine: adapters.clone(),
@@ -299,7 +301,9 @@ pub(super) fn test_suite() -> Suite {
         videos_only: true,
         square_previews: true,
         show_library: true,
-        diagnostics_last_heartbeat: std::time::Instant::now(),
+        diagnostics_activity_changed_at: std::time::Instant::now(),
+        diagnostics_activity_wait_reported: false,
+        startup_processing_recovery: Default::default(),
         diagnostics_processing_state: String::new(),
     }
 }
@@ -1632,7 +1636,12 @@ fn photo_page_player_is_beside_the_month_and_footer_keeps_counts_first() {
         assert!((title.center().y - play.center().y).abs() < 5.);
         assert!(play.left() > title.left());
         let counts = rect("Medien 3 · Photos 1 · Audios 1 · Videos 1");
-        let status = rect("Schreibmodus: JPEG-EXIF · Bereit");
+        let status = texts
+            .iter()
+            .find(|(text, _)| text.ends_with("Schreibmodus: JPEG-EXIF · Bereit"))
+            .expect("footer still presents the mode and status")
+            .1;
+
         assert!(counts.left() < status.left());
         assert!((counts.center().y - status.center().y).abs() < 2.);
         assert!(!texts.iter().any(|(text, _)| *text == "Mehr"));

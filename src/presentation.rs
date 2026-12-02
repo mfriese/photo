@@ -32,6 +32,7 @@ pub struct Suite {
     date_editor: Option<date_correction::Editor>,
     date_projection_revision: u64,
     processing_repeats: photosuite_application::processing::Repeats,
+    maintenance_rotation: photosuite_application::processing::rotation::Rotation,
     audio_library: photosuite_application::audio_library::Session,
     transcription_queue: photosuite_application::transcription::queue::QueueSession,
     transcription_seen: Option<photosuite_application::processing::inventory_sync::Revision>,
@@ -98,7 +99,9 @@ pub struct Suite {
     videos_only: bool,
     square_previews: bool,
     show_library: bool,
-    diagnostics_last_heartbeat: std::time::Instant,
+    diagnostics_activity_changed_at: std::time::Instant,
+    diagnostics_activity_wait_reported: bool,
+    startup_processing_recovery: photosuite_application::processing::maintenance::StartupRecovery,
     diagnostics_processing_state: String,
 }
 impl Suite {
@@ -162,6 +165,9 @@ impl Suite {
         if switched {
             self.location_open = false;
         }
+        self.maintenance_rotation.reset();
+        self.startup_processing_recovery = Default::default();
+        self.diagnostics_processing_state.clear();
         self.place_scope = None;
         self.place_refresh = None;
         self.place_options = None;
@@ -475,6 +481,7 @@ impl Suite {
 impl eframe::App for Suite {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.processing_repeats.clear();
+        self.maintenance_rotation.shutdown();
         self.diary.cancel();
         let _ = self
             .services
@@ -493,60 +500,6 @@ impl eframe::App for Suite {
         let frame_started = std::time::Instant::now();
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.update.start");
-        }
-        let diagnostics_work_active = self.collection.is_loading()
-            || self.index_maintenance.busy()
-            || self.audio_library.busy()
-            || self.geo_sweep.busy()
-            || self
-                .transcription_seen
-                .as_ref()
-                .is_some_and(|sync| sync.busy())
-            || self.transcription_queue.busy()
-            || self.transcription.busy()
-            || self.comments.is_loading()
-            || self.comments.is_saving();
-        let diagnostics_heartbeat_due = diagnostics_work_active
-            && self.diagnostics_last_heartbeat.elapsed() >= std::time::Duration::from_secs(30);
-        if diagnostics_heartbeat_due {
-            self.diagnostics_last_heartbeat = std::time::Instant::now();
-            if let Some(root) = self.root.as_deref() {
-                let audio_progress = self.audio_library.progress();
-                let inventory_progress = self
-                    .transcription_seen
-                    .as_ref()
-                    .map(|inventory| inventory.progress());
-                let queue_progress = self.transcription_queue.progress();
-                crate::diagnostics::event(
-                    root,
-                    format!(
-                        "ui.heartbeat items={} status={} collection_loading={} audio_stage={} audio_busy={} audio_progress={}/{} inventory_busy={} inventory_progress={}/{} gps_busy={} gps_progress={}/{} queue_busy={} queue_planning={} queue_held={} queue_mode={:?} queue_phase={:?} queue_progress={:.3}",
-                        self.items.len(),
-                        self.status,
-                        self.collection.is_loading(),
-                        self.audio_library
-                            .stage()
-                            .map_or("none", |stage| stage.label()),
-                        self.audio_library.busy(),
-                        audio_progress.checked,
-                        audio_progress.total,
-                        self.transcription_seen
-                            .as_ref()
-                            .is_some_and(|inventory| inventory.busy()),
-                        inventory_progress.map_or(0, |progress| progress.checked),
-                        inventory_progress.map_or(0, |progress| progress.total),
-                        self.geo_sweep.busy(),
-                        self.geo_sweep.progress().checked,
-                        self.geo_sweep.progress().total,
-                        self.transcription_queue.busy(),
-                        self.transcription_queue.planning(),
-                        self.transcription_queue.held(),
-                        self.transcription_queue.mode(),
-                        queue_progress.phase,
-                        queue_progress.fraction,
-                    ),
-                );
-            }
         }
         if let Some(root) = self.root.as_deref() {
             crate::diagnostics::ui_checkpoint(root, "ui.poll.date_corrections");
@@ -705,8 +658,9 @@ impl eframe::App for Suite {
                 Ok(collection) => {
                     let batch_items = collection.items.len();
                     let removed_items = collection.removed.len();
-                    self.transcription_complete =
-                        !self.collection.is_loading() && collection.unreadable == 0;
+                    self.transcription_complete = !self.collection.is_loading()
+                        && collection.unreadable == 0
+                        && !self.collection.progress().publication_failed;
                     if !collection.removed.is_empty() {
                         let removed: std::collections::HashSet<_> =
                             collection.removed.into_iter().collect();
@@ -734,13 +688,16 @@ impl eframe::App for Suite {
                         self.organization.observe_media(
                             &collection.root,
                             &collection.items,
-                            !self.collection.is_loading() && collection.unreadable == 0,
+                            self.transcription_complete,
                         );
                     }
                     for media in collection.items {
                         self.accept_collection_media(&collection.root, media);
                     }
-                    self.status = if collection.unreadable == 0 {
+                    self.status = if self.collection.progress().publication_failed {
+                        "SQLite-Inventar konnte nicht bestätigt werden · Dateien erneut prüfen"
+                            .into()
+                    } else if collection.unreadable == 0 {
                         "Bibliothek bereit".into()
                     } else {
                         format!("{} nicht lesbare Einträge", collection.unreadable)
@@ -924,6 +881,7 @@ pub fn create(
     );
     Suite {
         processing_repeats: Default::default(),
+        maintenance_rotation: Default::default(),
         transcription_queue: photosuite_application::transcription::queue::QueueSession::new(
             services.transcription_queue.clone(),
             services.transcription_engine.clone(),
@@ -1027,7 +985,9 @@ pub fn create(
         size: preferences.preview_size,
         square_previews: preferences.square_previews,
         show_library: preferences.show_library,
-        diagnostics_last_heartbeat: std::time::Instant::now(),
+        diagnostics_activity_changed_at: std::time::Instant::now(),
+        diagnostics_activity_wait_reported: false,
+        startup_processing_recovery: Default::default(),
         diagnostics_processing_state: String::new(),
         status: "Start-Einstellungen werden geladen …".into(),
         services,

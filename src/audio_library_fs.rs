@@ -19,8 +19,6 @@ use std::{
 type Inventory = BTreeMap<PathBuf, Fingerprint>;
 pub struct AudioLibrary {
     pub database: Arc<Database>,
-    pub tags: Option<Arc<dyn photosuite_application::organization::CatalogRepository>>,
-    pub comments: Option<Arc<dyn photosuite_application::comments::CommentRepository>>,
     pub durations: Arc<dyn DurationCache>,
     pub audio: Arc<dyn AudioSource>,
     pub priority: Arc<photosuite_application::work_priority::WorkPriority>,
@@ -104,6 +102,7 @@ impl AudioLibrary {
                 checked: index + 1,
                 total,
                 current: Some(year),
+                phase: Default::default(),
             });
         }
         crate::diagnostics::event(root, format!("audio.scan.complete files={}", files.len()));
@@ -208,26 +207,46 @@ impl Repository for AudioLibrary {
             })?;
         }
         if stage == Stage::Metadata {
-            if let Some(tags) = &self.tags {
-                photosuite_application::organization::rebuild_projection(
-                    tags.as_ref(),
-                    root,
-                    stop,
-                )?;
-            }
-            check(stop)?;
-            if let Some(comments) = &self.comments {
-                photosuite_application::comments::rebuild_catalog(
-                    comments.as_ref(),
-                    root,
-                    stop,
-                    &|_| {},
-                )?;
-            }
-            crate::date_correction_fs::reconcile(root, &self.database, &self.priority, stop)?;
-            return Ok(());
+            return crate::media_associations_fs::refresh(
+                &self.database,
+                &self.priority,
+                root,
+                true,
+                stop,
+                progress,
+            );
         }
         self.run(root, stage, stop, progress)
+    }
+    fn refresh(
+        &self,
+        root: &Path,
+        stage: Stage,
+        stop: &AtomicBool,
+        progress: &dyn Fn(Progress),
+    ) -> Result<usize, String> {
+        let checked = std::cell::Cell::new(0);
+        self.rerun(root, stage, stop, &|update| {
+            checked.set(update.checked);
+            progress(update);
+        })?;
+        match stage {
+            Stage::Inventory => self
+                .pending
+                .lock()
+                .map_err(|_| "Audioinventar unterbrochen".into())
+                .map(|pending| {
+                    pending
+                        .as_ref()
+                        .filter(|(library, _)| library == root)
+                        .map_or(0, |(_, files)| files.len())
+                }),
+            Stage::Durations | Stage::Metadata => {
+                self.run(root, Stage::Years, stop, &|_| {})?;
+                Ok(checked.get())
+            }
+            Stage::Years => Ok(checked.get()),
+        }
     }
     fn run(
         &self,
@@ -320,6 +339,7 @@ impl Repository for AudioLibrary {
                                 checked,
                                 total,
                                 current: Some(path.into()),
+                                phase: Default::default(),
                             });
                             let probe_started = std::time::Instant::now();
                             let probe_result = self.audio.probe(path);
@@ -398,6 +418,7 @@ impl Repository for AudioLibrary {
                     checked: total,
                     total,
                     current: None,
+                    phase: Default::default(),
                 });
                 // Individual measurement failures do not prevent GPS/transcription. Report them.
                 let measurement_errors = errors.len();
@@ -416,32 +437,13 @@ impl Repository for AudioLibrary {
                 );
             }
             Stage::Metadata => {
-                if let Some(tags) = &self.tags {
-                    photosuite_application::organization::restore_projection(
-                        tags.as_ref(),
-                        root,
-                        stop,
-                    )?;
-                }
-                check(stop)?;
-                if let Some(comments) = &self.comments
-                    && matches!(
-                        comments.read_cache(root)?,
-                        photosuite_application::comments::CommentCache::Missing
-                    )
-                {
-                    photosuite_application::comments::rebuild_catalog(
-                        comments.as_ref(),
-                        root,
-                        stop,
-                        &|_| {},
-                    )?;
-                }
-                crate::date_correction_fs::ensure_projection(
-                    root,
+                crate::media_associations_fs::refresh(
                     &self.database,
                     &self.priority,
+                    root,
+                    false,
                     stop,
+                    progress,
                 )?;
             }
             Stage::Years => {
@@ -496,14 +498,6 @@ mod tests {
         });
         let source = Arc::new(Source(std::sync::atomic::AtomicUsize::new(0)));
         let adapter = AudioLibrary {
-            tags: Some(Arc::new(crate::tag_store::SqliteTags {
-                database: database.clone(),
-                priority: Arc::default(),
-            })),
-            comments: Some(Arc::new(crate::comments_fs::SqliteComments {
-                database: database.clone(),
-                priority: Arc::default(),
-            })),
             database: database.clone(),
             durations: durations.clone(),
             audio: source.clone(),
@@ -574,6 +568,16 @@ mod tests {
         assert_eq!(cached.media[0].reference_time().unwrap().year(), "1980");
         assert_eq!(source.0.load(Ordering::SeqCst), 0);
         std::fs::rename(hidden, root.join("2026")).unwrap();
+        database
+            .replace_collection_inventory(
+                root,
+                &[
+                    photo.as_str().into(),
+                    "2026/audio/comments/com_20261121_120000.m4a".into(),
+                ],
+                &stop,
+            )
+            .unwrap();
         for stage in [
             Stage::Inventory,
             Stage::Durations,
@@ -597,6 +601,16 @@ mod tests {
             "explicit duration repeat must remeasure even a current cache"
         );
         std::fs::remove_file(root.join(crate::library_db::FILE)).unwrap();
+        database
+            .replace_collection_inventory(
+                root,
+                &[
+                    photo.as_str().into(),
+                    "2026/audio/comments/com_20261121_120000.m4a".into(),
+                ],
+                &stop,
+            )
+            .unwrap();
         // Derived length/year caches recover from audio files; authoritative links are rebuilt separately from media YAMLs.
         for stage in [
             Stage::Inventory,

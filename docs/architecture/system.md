@@ -36,17 +36,33 @@ Das Diagramm zeigt eine konzeptionelle Richtung, keine vollständige Aufrufkette
 
 ## Zustände und Datenablage
 
-- **Originalmedien** sind die Bild-, Video- und Audiodateien der Bibliothek. Sie bleiben lesbare Quelldateien; ihre Umbenennung oder Entfernung ist nur in ausdrücklich gestarteten Abläufen erlaubt.
-- **Einzelmedien-YAMLs** halten essentielle, nicht aus den Originalen rekonstruierbare Informationen, insbesondere Tags, Fotokommentarzuordnungen und Transkripte.
-- **SQLite** ist eine abgeleitete, neu aufbaubare Projektion für Such- und Arbeitsdaten. Sie ist keine zweite maßgebliche Quelle für Nutzdaten.
-- **Einstellungen** sind teils bibliotheksbezogen, teils appweit. Preferences merken unter anderem Startbibliothek und globale Modellwahl; bibliotheksbezogene Einstellungen liegen bei der jeweiligen Sammlung.
-- **Ortsdaten und Whisper-Modelle** sind gemeinsam genutzte lokale Ressourcen außerhalb einzelner Medienverzeichnisse.
+- **Originalmedien** sind die maßgeblichen Bild-, Video- und Audiodateien. Anzeige und Scan lesen sie; Änderungen erfolgen nur in ausdrücklich gestarteten Abläufen.
+- **Medien-YAMLs** (`yaml/Jahr/Monat/<Medium>.yaml`, Version 3) sind aktiv und maßgeblich für Tags, Kommentarverweise, Datumskorrekturen, Transkripte und Transkriptionsfehler. Diese Daten lassen sich nicht vollständig aus Originalen rekonstruieren.
+- **`yaml/library.sqlite`** (Schema 4) ist aktiv und vollständig neu aufbaubar. `media`/`collection_inventory` halten Medienindex und Startsnapshot; `media_tags`, `audio_comments`, `media_geo`, `audio_durations` und `transcription_jobs` sind Such-/Arbeitsprojektionen. `index_state` verwaltet Revisionen. Keine dieser Tabellen ist alleinige Quelle für essentielle Benutzerdaten.
+- **`yaml/settings.yaml`** ist aktiv für bibliotheksbezogene Einstellungen und Tastenkürzel. Der Bibliotheks-Locator sowie globale Transkriptions- und Geodatenoptionen liegen außerhalb der Sammlung in macOS-Preferences-Dateien.
+- **`yaml/runtime.yaml`** (Version 2) speichert Transkriptionsmodus und Fortschritt der täglichen Wartungsrotation.
+- **`yaml/diagnostics.log`** ist aktiv für Laufzeitdiagnosen und als FIFO-Puffer auf 50 MiB begrenzt. Es ist kein Ergebnislog der Queue.
+- **GeoNames-SQLite und Whisper-Modelle** sind gemeinsam genutzte, rekonstruierbare lokale Ressourcen.
 
-Die genauen Versionen, Pfade, Upgradegrenzen und Fehlerregeln stehen in [Datenverträgen](../DATA_FORMATS.md) und [Persistenz](../instructions/PERSISTENCE.md). Diese Übersicht fasst die Rollen zusammen und ersetzt sie nicht.
+Die genauen Feldverträge, Versionen, Upgradegrenzen und Fehlerregeln stehen in [Datenverträgen](../DATA_FORMATS.md) und [Persistenz](../instructions/PERSISTENCE.md). Diese Übersicht beschreibt Zweck und aktuelle Verwendung, nicht jedes Feld.
+
+| SQLite-Tabelle | Aufbau und Zweck im aktuellen Betrieb |
+| --- | --- |
+| `media` | Ein Eintrag je Medienpfad: Typ, YAML-Pfad, Aufnahme- und Referenzzeit. Aktiver Galerie-/Suchindex. |
+| `collection_inventory`, `collection_inventory_state` | Letzter vollständig bestätigter Dateisystembestand samt Scanzeit. Aktiver, vorläufiger Warmstartcache. |
+| `media_tags` | Medienpfad plus Tagname. Aktiver Filterindex; Quelle ist die Medien-YAML. |
+| `audio_comments` | Kommentar-ID mit Foto- und Audiopfad. Aktiver Zuordnungsindex; Quelle ist die Foto-YAML. |
+| `media_geo` | GPS-Prüfstatus, Koordinaten und nächste Ortszuordnung. Aktiver, rekonstruierbarer Geo-Index. |
+| `audio_durations`, `audio_verifications` | Gemessene Dauern je Mediendatei und letzter Jahresabgleich. Aktiv für Audioleisten und Wartung. |
+| `transcription_jobs` | Queue-Status, Quellenstand und Fehler je Transkriptionsquelle. Aktiver Queue-/Suchindex; Transkript und Fehlerquelle bleiben in Medien-YAML. |
+| `media_association_stage` | Prüfstempel und abgeleitete Zuordnungen je Medien-YAML. Zwischenspeicher für fortsetzbare Batches. |
+| `index_state` | Instanz-ID und Änderungsrevisionen der Projektionen. Aktiv für Revisionsschutz und konkurrierende Schreibvorgänge. |
+
+Views wie `media_overview`, `geo_overview`, `transcription_overview` und `tags` sind abgeleitete Lesesichten, keine zusätzlichen Speicherquellen.
 
 ## Hintergrundarbeit
 
-Scans, Medienprobes, Datenbankpflege, Downloads und Inferenz laufen über Anwendungssitzungen und begrenzte Ereigniskanäle im Hintergrund. Die Präsentation fragt Sitzungszustand ab und zeigt Fortschritt, Warnungen und Fehler. Bibliothekswechsel und Abbruch müssen alte Ergebnisse von der aktuellen Bibliothekssitzung trennen. Wartungsphasen koordinieren gemeinsame Ressourcen; sichtbares Laden eines Mediums bleibt davon ein eigener interaktiver Vorgang.
+Scans, Medienprobes, Datenbankpflege, Downloads und Inferenz laufen über Anwendungssitzungen und begrenzte Ereigniskanäle im Hintergrund. Die App koordiniert Audioindex, Orte und Transkription seriell nach Bereitschaft. Die Tageswartung plant getrennte Aktualisierungen anhand des gespeicherten Fortschritts. Bibliothekswechsel und Abbruch trennen alte Ergebnisse von der aktuellen Sitzung.
 
 Die konkreten Regeln für Abbruch, Shutdown, Priorität und Ressourcenfreigabe stehen in [Medienverarbeitung](../instructions/PROCESSING.md).
 

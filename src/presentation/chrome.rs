@@ -12,6 +12,7 @@ impl super::Suite {
     pub(super) fn status_bar(&mut self, ctx: &egui::Context) {
         self.media_counts.observe(&self.items);
         let counts = self.media_counts;
+        let activity = self.processing_activity();
         egui::TopBottomPanel::bottom("status")
             .frame(theme::panel(theme::SURFACE, 8))
             .show(ctx, |ui| {
@@ -31,7 +32,14 @@ impl super::Suite {
                             if videos { " · Nur Videos" } else { "" }
                         ),
                     };
-                    let mut details = format!("{mode}{filters}");
+                    use super::transcription_control::ActivityState;
+                    let highlight_activity =
+                        self.root.is_some() && activity.state != ActivityState::Idle;
+                    let mut details = if highlight_activity {
+                        format!("{} · {mode}{filters}", activity.text())
+                    } else {
+                        format!("{mode}{filters}")
+                    };
                     if self.import_panel.running() {
                         details.push_str(" · Import / Duplikatprüfung aktiv");
                     }
@@ -59,8 +67,13 @@ impl super::Suite {
                     .on_hover_text(&tooltip);
                     let text = details;
                     let mut label = egui::RichText::new(&text).size(12.).color(theme::MUTED);
-                    if !self.preferences_error.is_empty() || !self.organization.error().is_empty() {
+                    if activity.state == ActivityState::Failed
+                        || !self.preferences_error.is_empty()
+                        || !self.organization.error().is_empty()
+                    {
                         label = label.color(egui::Color32::LIGHT_RED);
+                    } else if activity.state == ActivityState::Running {
+                        label = label.color(theme::ACCENT);
                     }
                     ui.add(egui::Label::new(label).truncate())
                         .on_hover_text(text);

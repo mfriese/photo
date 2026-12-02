@@ -222,7 +222,15 @@ pub fn read(root: &Path) -> Result<(RuntimeState, Option<Vec<u8>>), String> {
     }
     Ok((read_document(&bytes)?, Some(bytes)))
 }
-pub fn save(root: &Path, state: &RuntimeState, expected: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn save(
+    root: &Path,
+    state: &RuntimeState,
+    expected: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE
+        .lock()
+        .map_err(|_| "Betriebszustand-Schreibsperre unterbrochen")?;
     validate_maintenance(&state.maintenance)?;
     let doc = DocumentV2 {
         version: 2,
@@ -247,6 +255,55 @@ pub fn save(root: &Path, state: &RuntimeState, expected: Option<&[u8]>) -> Resul
     let path = crate::metadata_fs::library_path(root, FILE, true)?;
     crate::metadata_fs::atomic_write_if_current(&path, &bytes, expected)?;
     Ok(bytes)
+}
+
+pub(crate) struct MaintenanceStore;
+impl photosuite_application::processing::rotation::Store for MaintenanceStore {
+    fn now(&self) -> String {
+        chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn load(&self, root: &Path) -> Result<(MaintenanceState, Option<Vec<u8>>), String> {
+        let (state, revision) = read(root)?;
+        Ok((state.maintenance, revision))
+    }
+
+    fn save(
+        &self,
+        root: &Path,
+        maintenance: &MaintenanceState,
+        expected: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        let (mut state, revision) = read(root)?;
+        if revision.as_deref() != expected {
+            return Err("runtime.yaml geändert; Tageswartung wird erneut geprüft".into());
+        }
+        let transition = if maintenance.state == Some(MaintenanceRunState::Running) {
+            "begin"
+        } else if maintenance.state == Some(MaintenanceRunState::Completed) {
+            "complete"
+        } else {
+            "failed"
+        };
+        state.maintenance = maintenance.clone();
+        let result = save(root, &state, expected)?;
+        if let Some(task) = maintenance.last_step {
+            crate::diagnostics::event(
+                root,
+                format!(
+                    "maintenance.rotation.{transition} task={} files={}",
+                    task.key(),
+                    maintenance.number_of_files.unwrap_or(0)
+                ),
+            );
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) fn mode_from_revision(bytes: &[u8]) -> Result<Mode, String> {
+    Ok(read_document(bytes)?.transcription.mode)
 }
 
 #[cfg(test)]

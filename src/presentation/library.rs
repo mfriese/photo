@@ -57,10 +57,6 @@ impl super::Suite {
                 ui.spacing_mut().button_padding.y = 1.;
                 ui.visuals_mut().collapsing_header_frame = true;
                 let years = {
-                    let _operation = self
-                        .root
-                        .as_deref()
-                        .map(|root| crate::diagnostics::operation(root, "ui.sidebar_year_groups"));
                     let mut years = self.collection.groups().clone();
                     for (year,months) in photosuite_application::date_correction::groups(&self.date_corrections.catalog) {years.entry(year).or_default().extend(months);}
                     // Tests and a manually supplied collection may have no loading session.

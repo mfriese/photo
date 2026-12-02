@@ -335,26 +335,17 @@ pub fn content_group<R>(
         })
 }
 /// Compact counterpart of content_group for information popovers.
-pub const QUEUE_HEADER_HEIGHT: f32 = 26.;
-pub const QUEUE_COLLAPSED_HEADER_HEIGHT: f32 = 20.;
-
 pub fn compact_group<R>(
     ui: &mut egui::Ui,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     group_with_margin(ui, egui::Margin::same(8), body)
 }
-/// Preserve generous open cards; collapsed queue rows use about two thirds of their old height.
 pub fn queue_step_group<R>(
     ui: &mut egui::Ui,
-    collapsed: bool,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    group_with_margin(
-        ui,
-        egui::Margin::symmetric(8, if collapsed { 4 } else { 8 }),
-        body,
-    )
+    group_with_margin(ui, egui::Margin::symmetric(8, 2), body)
 }
 fn group_with_margin<R>(
     ui: &mut egui::Ui,

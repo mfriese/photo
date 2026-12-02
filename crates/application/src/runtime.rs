@@ -37,6 +37,17 @@ impl MaintenanceTask {
             .unwrap();
         Self::ORDER[(index + 1) % Self::ORDER.len()]
     }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CollectionInventory => "Bibliotheksbestand",
+            Self::AudioInventory => "Audiobestand",
+            Self::AudioDurations => "Audiodauern",
+            Self::MediaAssociations => "Medienzuordnungen",
+            Self::GpsLocations => "GPS-Prüfung",
+            Self::PlaceResolution => "Ortsauflösung",
+            Self::TranscriptionCandidates => "Transkriptionsprüfung",
+        }
+    }
     pub fn key(self) -> &'static str {
         match self {
             Self::CollectionInventory => "collection_inventory",

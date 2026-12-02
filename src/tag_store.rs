@@ -77,6 +77,7 @@ impl CatalogRepository for SqliteTags {
     }
 
     fn load(&self, root: &Path) -> Result<StoredCatalog, String> {
+        let _operation = crate::diagnostics::operation(root, "tags.sqlite_cache_read");
         self.database.read(root, |tx| {
             let revision = library_db::revision(tx, Section::Tags)?;
             let mut catalog = TagCatalog::default();

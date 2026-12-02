@@ -228,7 +228,11 @@ pub fn steps(
                 Stage::Durations => {
                     format!("{} gespeicherte Dauern", audio.snapshot().durations.len())
                 }
-                Stage::Metadata => "Tags und Foto-Kommentarzuordnungen".into(),
+                Stage::Metadata => progress
+                    .phase
+                    .label()
+                    .unwrap_or("Tags und Foto-Kommentarzuordnungen")
+                    .into(),
                 Stage::Years => format!("{} Jahresblöcke für Alles", audio.snapshot().years.len()),
             },
             current: progress.current,
@@ -356,7 +360,7 @@ pub fn steps(
     });
     rows
 }
-/// Bounded, deduplicated per-step requests. Repeats wait for exclusive worker ownership.
+/// Session-only, deduplicated per-step requests. Repeats wait for exclusive worker ownership.
 #[derive(Default)]
 pub struct Repeats {
     pending: std::collections::VecDeque<Step>,
@@ -419,7 +423,6 @@ impl Repeats {
             if mode != Mode::Running {
                 queue.set_mode(mode);
             }
-            queue.rescan();
             self.pending.pop_front();
             return;
         }
@@ -490,6 +493,34 @@ pub fn control(
 mod tests {
     use super::*;
     use crate::domain::comments::Comment;
+    #[test]
+    fn manual_repeats_remain_fifo_in_memory_without_advancing_the_saved_plan() {
+        let mut saved = crate::runtime::RuntimeState::default();
+        saved.maintenance.begin(
+            crate::runtime::MaintenanceTask::AudioInventory,
+            "2026-12-01T08:00:00Z".into(),
+        );
+        saved
+            .maintenance
+            .complete("2026-12-01T08:00:10Z".into(), 42);
+        let saved_before = saved.clone();
+        let mut repeats = Repeats::default();
+
+        repeats.request(Step::Years);
+        repeats.request(Step::AudioInventory);
+        repeats.request(Step::Years);
+
+        assert_eq!(
+            repeats.pending.iter().copied().collect::<Vec<_>>(),
+            [Step::Years, Step::AudioInventory,]
+        );
+        assert_eq!(saved, saved_before);
+        assert_eq!(
+            saved.maintenance.next_task(),
+            crate::runtime::MaintenanceTask::AudioDurations
+        );
+    }
+
     #[test]
     fn inventory_preserves_photo_targets_deduplicates_and_rejects_foreign_media() {
         let root = Path::new("/photos");
@@ -591,3 +622,4 @@ mod tests {
 pub mod inventory_sync;
 
 pub mod maintenance;
+pub mod rotation;

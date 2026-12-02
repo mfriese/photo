@@ -41,6 +41,7 @@ fn add_photo(
 }
 impl CommentRepository for SqliteComments {
     fn read_cache(&self, root: &Path) -> Result<CommentCache, String> {
+        let _operation = crate::diagnostics::operation(root, "comments.sqlite_cache_read");
         self.database.read(root, |tx| {
             let revision = library_db::revision(tx, Section::Comments)?;
             if revision.is_none() {

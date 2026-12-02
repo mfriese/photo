@@ -61,6 +61,14 @@ pub trait Repository: Send + Sync + 'static {
         photo: &LibraryFile,
         stop: &AtomicBool,
     ) -> Result<Snapshot, String>;
+    fn cached_position(
+        &self,
+        _root: &Path,
+        _photo: &LibraryFile,
+        _stop: &AtomicBool,
+    ) -> Result<Option<Snapshot>, String> {
+        Ok(None)
+    }
     fn save_place(
         &self,
         root: &Path,

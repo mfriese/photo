@@ -218,6 +218,26 @@ pub(crate) fn visit(
     priority: &photosuite_application::work_priority::WorkPriority,
     mut visitor: impl FnMut(LibraryFile, Record, Vec<u8>) -> Result<(), String>,
 ) -> Result<(), String> {
+    visit_paths(root, cancel, priority, |path| {
+        let bytes = read(path)?.ok_or("Medien-YAML während Neuaufbau entfernt")?;
+        let record = parse(&bytes)?;
+        let file = LibraryFile::new(record.file.clone())?;
+        if self::path(root, &file, false)? != path {
+            return Err(format!(
+                "Medien-YAML liegt am falschen Ort: {}",
+                path.display()
+            ));
+        }
+        visitor(file, record, bytes)
+    })
+}
+
+pub(crate) fn visit_paths(
+    root: &Path,
+    cancel: &AtomicBool,
+    priority: &photosuite_application::work_priority::WorkPriority,
+    mut visitor: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let marker = crate::metadata_fs::library_path(root, "yaml/.scan", false)?;
     let base = marker.parent().ok_or("YAML-Verzeichnis fehlt")?;
     if !base.try_exists().map_err(|e| e.to_string())? {
@@ -262,16 +282,7 @@ pub(crate) fn visit(
         if crate::domain::Media::from_path(media_name.into(), String::new()).is_none() {
             continue;
         }
-        let bytes = read(entry.path())?.ok_or("Medien-YAML während Neuaufbau entfernt")?;
-        let record = parse(&bytes)?;
-        let file = LibraryFile::new(record.file.clone())?;
-        if path(root, &file, false)? != entry.path() {
-            return Err(format!(
-                "Medien-YAML liegt am falschen Ort: {}",
-                entry.path().display()
-            ));
-        }
-        visitor(file, record, bytes)?;
+        visitor(entry.path())?;
     }
     Ok(())
 }

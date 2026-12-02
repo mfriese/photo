@@ -192,8 +192,15 @@ impl QueueStore for SqliteTranscriptionQueue {
                 runtime: None,
             });
         let (mut state, runtime) = crate::runtime_state_fs::read(root)?;
-        if runtime != expected.runtime {
-            return Err("runtime.yaml extern geändert; erneut laden".into());
+        if runtime != expected.runtime
+            && expected
+                .runtime
+                .as_deref()
+                .map(crate::runtime_state_fs::mode_from_revision)
+                .transpose()?
+                != runtime.as_ref().map(|_| state.transcription.mode)
+        {
+            return Err("Transkriptionsmodus in runtime.yaml geändert; erneut laden".into());
         }
         let previous=self.database.transaction(root,|tx|{
    if library_db::revision(tx,Section::Transcription)?!=expected.index{return Err(library_db::invalid("Warteschlange extern geändert"));}
@@ -749,6 +756,34 @@ mod tests {
             assert_eq!(fs::read(yaml).unwrap(), b"broken: [");
         }
     }
+    #[test]
+    fn daily_runtime_updates_preserve_the_queue_revision_and_user_mode() {
+        use photosuite_application::{processing::rotation::Store, runtime::MaintenanceTask};
+        let root = tempfile::tempdir().unwrap();
+        let queue = SqliteTranscriptionQueue::default();
+        queue.save_mode(root.path(), Mode::Paused).unwrap();
+        let mut journal = queue.load(root.path()).unwrap();
+        let store = crate::runtime_state_fs::MaintenanceStore;
+        let (mut maintenance, revision) = store.load(root.path()).unwrap();
+        maintenance.begin(
+            MaintenanceTask::CollectionInventory,
+            "2026-12-01T00:00:00Z".into(),
+        );
+        let revision = store
+            .save(root.path(), &maintenance, revision.as_deref())
+            .unwrap();
+        maintenance.complete("2026-12-01T00:00:01Z".into(), 12);
+        store
+            .save(root.path(), &maintenance, Some(&revision))
+            .unwrap();
+        assert_eq!(queue.load_mode(root.path()).unwrap(), Mode::Paused);
+
+        journal.revision = Some(queue.save(root.path(), &journal).unwrap());
+        queue.save_mode(root.path(), Mode::Running).unwrap();
+        assert!(queue.save(root.path(), &journal).is_err());
+        assert_eq!(store.load(root.path()).unwrap().0, maintenance);
+    }
+
     #[test]
     fn queue_modes_and_failures_round_trip_and_external_or_symbolic_metadata_remains_intact() {
         let root = tempfile::tempdir().unwrap();

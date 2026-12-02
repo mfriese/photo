@@ -120,6 +120,7 @@ mod tests {
 /// Ports are supplied exclusively by the composition root.
 #[derive(Clone)]
 pub struct Services {
+    pub maintenance_state: Option<std::sync::Arc<dyn crate::processing::rotation::Store>>,
     pub date_corrections: Option<std::sync::Arc<dyn crate::date_correction::Repository>>,
     pub audio_library: Option<std::sync::Arc<dyn crate::audio_library::Repository>>,
     pub location_index: std::sync::Arc<dyn crate::media_geo::LocationIndex>,

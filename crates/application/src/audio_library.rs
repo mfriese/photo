@@ -40,11 +40,35 @@ pub struct Snapshot {
     pub years: Vec<(String, f64)>,
     pub warnings: Vec<String>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressPhase {
+    #[default]
+    Work,
+    ReadingInventory,
+    ListingMetadata,
+    CheckingMetadata,
+    VerifyingSources,
+    SavingIndex,
+}
+impl ProgressPhase {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Work => None,
+            Self::ReadingInventory => Some("Medienbestand aus SQLite laden"),
+            Self::ListingMetadata => Some("Metadatendateien zählen"),
+            Self::CheckingMetadata => Some("Tags, Kommentare und Datum prüfen"),
+            Self::VerifyingSources => Some("Quelländerungen kontrollieren"),
+            Self::SavingIndex => Some("Zuordnungen in SQLite übernehmen"),
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Progress {
     pub checked: usize,
     pub total: usize,
     pub current: Option<PathBuf>,
+    pub phase: ProgressPhase,
 }
 pub trait Repository: Send + Sync + 'static {
     /// Read only SQLite; do not stat/open audio files or enumerate media directories.
@@ -57,6 +81,20 @@ pub trait Repository: Send + Sync + 'static {
         progress: &dyn Fn(Progress),
     ) -> Result<(), String> {
         self.run(root, stage, stop, progress)
+    }
+    fn refresh(
+        &self,
+        root: &Path,
+        stage: Stage,
+        stop: &AtomicBool,
+        progress: &dyn Fn(Progress),
+    ) -> Result<usize, String> {
+        let checked = std::cell::Cell::new(0);
+        self.rerun(root, stage, stop, &|update| {
+            checked.set(update.checked);
+            progress(update);
+        })?;
+        Ok(checked.get())
     }
     fn run(
         &self,
@@ -97,7 +135,7 @@ struct Worker {
     stop: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
     rx: mpsc::Receiver<Result<Snapshot, String>>,
-    progress: mpsc::Receiver<Progress>,
+    progress: Arc<std::sync::Mutex<Option<Progress>>>,
     generation: u64,
     stage: Option<Stage>,
 }
@@ -206,16 +244,21 @@ impl Session {
             if !allowed && w.stage.is_some() {
                 w.stop.store(true, Ordering::Relaxed);
             }
-            for progress in w.progress.try_iter() {
-                if w.generation == self.generation {
-                    self.progress = progress;
-                }
+            if let Some(progress) = w.progress.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && w.generation == self.generation
+            {
+                self.progress = progress;
             }
             if !w.handle.is_finished() {
                 return;
             }
             let w = self.worker.take().unwrap();
             let joined = w.handle.join().is_ok();
+            if let Some(progress) = w.progress.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && w.generation == self.generation
+            {
+                self.progress = progress;
+            }
             if w.generation == self.generation && !w.stop.load(Ordering::Relaxed) {
                 let result = if joined {
                     w.rx.try_recv()
@@ -232,6 +275,7 @@ impl Session {
                             self.forced[self.next] = false;
                             self.completed[self.next] = self.progress.clone();
                             self.completed[self.next].checked = self.completed[self.next].total;
+                            self.completed[self.next].phase = ProgressPhase::Work;
                             self.next += 1;
                         }
                     }
@@ -257,7 +301,8 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let (tx, rx) = mpsc::sync_channel(1);
-        let (ptx, progress) = mpsc::sync_channel(1);
+        let progress = Arc::new(std::sync::Mutex::new(None));
+        let latest = progress.clone();
         self.progress = Progress::default();
         let force = stage.is_some_and(|stage| {
             self.forced[STAGES
@@ -269,7 +314,7 @@ impl Session {
             let result = (|| {
                 if let Some(stage) = stage {
                     let notify = |p| {
-                        let _ = ptx.try_send(p);
+                        *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
                     };
                     if force {
                         repo.rerun(&root, stage, &cancel, &notify)?;
@@ -292,6 +337,14 @@ impl Session {
             generation: self.generation,
             stage,
         });
+    }
+    /// Retry this stage while preserving already completed stages.
+    pub fn retry_current(&mut self) {
+        self.error.clear();
+        self.admitted_at = None;
+    }
+    pub fn reload_projection(&mut self) {
+        self.loaded = self.repository.is_none();
     }
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -391,6 +444,7 @@ mod tests {
                 checked: 1,
                 total: 1,
                 current: None,
+                phase: Default::default(),
             });
             Ok(())
         }

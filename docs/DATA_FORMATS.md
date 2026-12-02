@@ -8,11 +8,11 @@ Stand der ersten eingefrorenen Basis: 22. November 2026. Diese Zusage beginnt be
 | --- | --- | --- | --- |
 | Medien-YAML | 3 | Tags, Kommentar-UUID/Audiopfad, Datumskorrektur, Transkript mit Segmenten und Quellenstand, Fehlermarker | `tests/fixtures/formats/media/v3/` |
 | Bibliothekseinstellungen | 1 | Einstellungen und Tastenkürzel | `tests/fixtures/formats/settings/v1/` |
-| Betriebszustand | 2 (Upgrade aus 1) | Transkriptionsmodus plus typisierter Wartungsplan mit festem Task-Katalog und letztem Laufzustand | `tests/fixtures/formats/runtime/v1/`, `tests/fixtures/formats/runtime/v2/` |
+| Betriebszustand | 2 (Upgrade aus 1) | Transkriptionsmodus und letzter Lauf der Tageswartung | `tests/fixtures/formats/runtime/v1/`, `tests/fixtures/formats/runtime/v2/` |
 | Lokaler Bibliotheks-Locator | 1 | letzte Bibliothek, optionale Historie | `tests/fixtures/formats/locator/v1/` |
 | Globale Transkriptionseinstellungen | 1 | Modell und Sprache | `tests/fixtures/formats/transcription/v1/` |
 | Globale Geodateneinstellungen | 1 | Aktivierung und optionale SHA-256 | `tests/fixtures/formats/geodata/v1/` |
-| Bibliotheksindex SQLite | 3 | Rekonstruierbare Projektionen plus zuletzt vollständig bestätigtes Medieninventar | `src/library_db.rs` |
+| Bibliotheksindex SQLite | 4 (Upgrade aus 2 und 3) | Rekonstruierbare Projektionen, bestätigtes Medieninventar und Zwischenstand der Medienzuordnungen | `src/library_db.rs` |
 
 Originalmedien werden durch Formatupgrades niemals verändert. SQLite und heruntergeladene Modelle/Geo-Daten sind rekonstruierbar und keine zusätzliche maßgebliche Quelle. Ein Schemawechsel muss den Index aus den erhaltenen Quellen neu aufbauen können; ein inkompatibler Index darf nicht mit erfolgreichem leeren Bestand verwechselt werden.
 
@@ -32,9 +32,9 @@ Die Fixtures sind synthetisch, enthalten keine echten Bibliotheksdaten und werde
 
 ### Betriebszustand runtime.yaml: Version 1 → 2
 
-Version 2 ergänzt `maintenance` und erhält `transcription.mode` unverändert. Beim Lesen von Version 1 wird der Wartungsstand als noch nicht begonnen interpretiert; die erste fest definierte Wartungsaufgabe ist damit der nächste Schritt. Die Migration erfolgt beim nächsten Speichern über denselben revisionsgeprüften atomaren Schreibpfad. Lesen allein verändert die Quelldatei nicht. Unbekannte Versionen oder Felder werden abgelehnt und erhalten.
+Version 2 ergänzt `maintenance` und erhält `transcription.mode` unverändert. Beim Upgrade aus Version 1 ist der Wartungsstand leer. Die Migration wird beim nächsten Speichern über denselben revisionsgeprüften atomaren Schreibpfad ausgeführt; Lesen allein ändert die Datei nicht. Unbekannte Versionen oder Felder werden abgelehnt und erhalten.
 
-Der Wartungsplan enthält ausschließlich den zuletzt begonnenen Schritt, Zustand (`running`, `completed` oder `failed`), Beginn, Ende und die geprüfte Dateianzahl. Bei `running` nach einem Neustart wird derselbe Schritt wieder aufgenommen. `completed`/`failed` lassen den festen Katalog zum Folgeschritt weitergehen. Zeitpunkte werden in UTC gespeichert. Die feste Reihenfolge ist im Application-Code versioniert; bestehende Task-Schlüssel werden nicht umbenannt oder umgedeutet. V1 und V2 Fixtures bleiben dauerhaft erhalten; `baseline-2026-11-22.json` bleibt unverändert und V2 wird durch ein eigenes Baseline-Manifest versiegelt.
+Das Formatmodell definiert letzten Schritt, Zustand (`running`, `completed` oder `failed`), Beginn, Ende und geprüfte Dateianzahl. Es modelliert die Rotation Inventar → Audioinventar → Dauern → Zuordnungen → GPS → Ortsauflösung → Transkriptionskandidaten: höchstens ein neuer Schritt pro UTC-Kalendertag; unterbrochene Schritte können sofort fortgesetzt werden. Die App speichert `running` vor Beginn, `completed` oder `failed` nach Ende. Eine Unterbrechung lässt `running` bestehen. Änderungen am Transkriptionsmodus erhalten den Wartungsstand. V1/V2-Fixtures und Baseline-Manifeste bleiben unverändert.
 
 ## SQLite nach einer Quellformatmigration
 
@@ -49,3 +49,5 @@ Bei jeder SQLite-Änderung betroffene Tabellen und ihre Indizes, Fremdschlüssel
 Eine gemeinsame Datenbank-Schemaversion ordnet die technischen Schritte; nicht vorsorglich voneinander unabhängige Versionszähler je Tabelle einführen. Tabellenbezogene Schritte in einer definierten Reihenfolge und transaktional veröffentlichen. Fixtures der alten Schemastände, Schema-/Inhaltstests sowie Fehler-/Rollbacktests vor Freigabe ergänzen. Unbeteiligte Tabellen dürfen ihre Daten behalten; bestätigte, nicht rekonstruierbare Benutzerdaten dürfen niemals in solche Migrationen verlagert werden. Nach Abbruch entweder alter konsistenter Stand oder vollständig neuer Stand, kein Mischzustand.
 
 SQLite-Schema 2 → 3 ergänzt `collection_inventory` und `collection_inventory_state` atomar. Der Upgradepfad erhält alle vorhandenen Tabellen und Daten; er behauptet keinen vollständigen alten Bestand. Bis zum ersten vollständigen, fehlerfreien Scan dient `media` nur als vorläufiger Startcache. Der vollständige Snapshot wird danach in einer Transaktion ersetzt. Abgebrochene oder fehlerhafte Scans veröffentlichen keinen neuen Snapshot.
+
+SQLite-Schema 3 → 4 ergänzt transaktional `media_association_stage`. Der Upgradepfad aus Schema 2 legt zusätzlich die Inventartabellen an. Beide Pfade erhalten bestehende Daten. Der [Schema-3-Stand](../tests/fixtures/formats/sqlite/v3/library.sql) dient als eingefrorene Upgrade-Fixture. Die Tabelle enthält ausschließlich abgeleitete Tags, Kommentarverweise, Datum und den Quellstempel. Nach vollständiger Veröffentlichung wird sie geleert. YAML-Versionen und eingefrorene Fixtures bleiben unverändert. Ältere App-Versionen können für SQLite einen Neuaufbau benötigen.

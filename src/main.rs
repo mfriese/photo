@@ -32,6 +32,7 @@ mod infrastructure;
 mod library_db;
 mod library_index_fs;
 mod library_preferences_fs;
+mod media_associations_fs;
 mod media_geo_fs;
 mod media_records_fs;
 mod media_trash_fs;
@@ -118,9 +119,8 @@ fn main() -> eframe::Result {
         priority: priority.clone(),
     });
     let services = application::Services {
+        maintenance_state: Some(std::sync::Arc::new(runtime_state_fs::MaintenanceStore)),
         audio_library: Some(std::sync::Arc::new(audio_library_fs::AudioLibrary {
-            tags: Some(tag_repository.clone()),
-            comments: Some(comment_repository.clone()),
             database: database.clone(),
             durations: std::sync::Arc::new(duration_cache_fs::SqliteDurations {
                 database: database.clone(),

@@ -97,7 +97,7 @@ pub enum Phase {
 pub struct WorkProgress {
     pub phase: Phase,
     pub fraction: f32,
-    /// A provisional recognized segment for the bounded live log, not persistence.
+    /// A provisional recognized segment for the session result log, not persistence.
     pub finding: Option<String>,
 }
 #[derive(Clone, Debug)]
@@ -131,18 +131,27 @@ pub struct Receipt {
     pub record: LibraryFile,
     pub excerpt: String,
 }
-/// Latest 16 recognized segments plus bounded file-start headings. Not persisted.
+/// Session-scoped processing results. Not persisted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
     pub source: LibraryFile,
     pub text: Option<String>,
+    pub category: LogCategory,
+    pub status: LogStatus,
+    pub error: Option<String>,
 }
-const LOG_LIMIT: usize = 16;
-fn push_bounded<T>(queue: &mut VecDeque<T>, value: T) {
-    if queue.len() == LOG_LIMIT {
-        queue.pop_front();
-    }
-    queue.push_back(value);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogCategory {
+    Status,
+    Information,
+    Error,
+    Transcript,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogStatus {
+    Active,
+    Completed,
+    Failed,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Indicator {
@@ -158,19 +167,6 @@ struct Catalog {
 }
 fn push_log(log: &mut VecDeque<LogEntry>, value: LogEntry) {
     log.push_back(value);
-    while log.iter().filter(|entry| entry.text.is_some()).count() > LOG_LIMIT {
-        while let Some(entry) = log.pop_front() {
-            if entry.text.is_some() {
-                break;
-            }
-        }
-    }
-    while log.len() > LOG_LIMIT * 2 + 1 {
-        // Empty/silent files must not evict one of the latest sixteen findings.
-        if let Some(index) = log.iter().position(|entry| entry.text.is_none()) {
-            log.remove(index);
-        }
-    }
 }
 enum Event {
     Mode(Result<Mode, String>),
@@ -198,6 +194,7 @@ pub struct QueueSession {
     mode_loaded: bool,
     automatic_start: bool,
     journal: Option<Journal>,
+    journal_counts: (usize, usize, usize),
     active: Option<Active>,
     model: Option<ModelChoice>,
     hold: bool,
@@ -210,6 +207,7 @@ pub struct QueueSession {
     controls_dirty: bool,
     retry_pending: bool,
     forced: BTreeSet<LibraryFile>,
+    retry_once: BTreeSet<LibraryFile>,
     closed: bool,
 }
 fn check(cancel: &AtomicBool) -> Result<(), String> {
@@ -335,6 +333,35 @@ fn plan(
     });
     Ok(journal)
 }
+pub(crate) fn refresh_candidates(
+    store: &dyn QueueStore,
+    root: &Path,
+    sources: Vec<Candidate>,
+    stop: &AtomicBool,
+    progress: &(dyn Fn(crate::audio_library::Progress) + Sync),
+) -> Result<Journal, String> {
+    let total = sources.len();
+    let catalog = Catalog {
+        root: root.into(),
+        sources,
+        complete: true,
+    };
+    plan(store, &catalog, stop, &BTreeSet::new(), &|update| {
+        if matches!(update.phase, Phase::Planning | Phase::Saving) {
+            progress(crate::audio_library::Progress {
+                checked: if update.phase == Phase::Saving {
+                    total
+                } else {
+                    (update.fraction * total as f32).round() as usize
+                },
+                total,
+                current: None,
+                phase: Default::default(),
+            });
+        }
+    })
+}
+
 struct RunContext<'a> {
     force: bool,
     root: &'a Path,
@@ -456,6 +483,7 @@ impl QueueSession {
             mode_loaded: false,
             automatic_start: false,
             journal: None,
+            journal_counts: (0, 0, 0),
             active: None,
             model: None,
             hold: false,
@@ -472,6 +500,7 @@ impl QueueSession {
             controls_dirty: false,
             retry_pending: false,
             forced: BTreeSet::new(),
+            retry_once: BTreeSet::new(),
             closed: false,
         }
     }
@@ -558,6 +587,7 @@ impl QueueSession {
         self.generation += 1;
         self.catalog = None;
         self.forced.clear();
+        self.retry_once.clear();
         self.journal = None;
         self.reconcile = false;
         self.current = None;
@@ -586,6 +616,7 @@ impl QueueSession {
             }
             self.generation += 1;
             self.forced.clear();
+            self.retry_once.clear();
             self.journal = None;
             self.retry_pending = false;
             if self.catalog.is_some() || !self.mode_loaded {
@@ -660,11 +691,23 @@ impl QueueSession {
             .iter()
             .map(|candidate| candidate.source.clone())
             .collect();
+        self.retry_once.clear();
         self.reconcile = true;
         self.error.clear();
         self.retry_pending = false;
         self.set_mode(Mode::Running);
         Ok(self.forced.len())
+    }
+    pub(crate) fn adopt_refresh(&mut self, root: &Path, journal: Journal) {
+        if self
+            .catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.root == root)
+        {
+            self.set_journal(journal);
+            // Preserve a reconciliation already requested by controls or an inventory change.
+            self.error.clear();
+        }
     }
     pub fn rescan(&mut self) {
         self.error.clear();
@@ -680,22 +723,25 @@ impl QueueSession {
     }
     pub fn retry_failed(&mut self) {
         self.retry_pending = true;
-        self.resume();
+        self.error.clear();
+        if self.journal.is_none() {
+            self.reconcile = true;
+        }
+        self.mode_loaded = true;
+        self.mode.store(Mode::Running.byte(), Ordering::Relaxed);
         self.apply_retry();
     }
     fn apply_retry(&mut self) {
         if !self.retry_pending || self.active.is_some() {
             return;
         }
-        if let Some(journal) = &mut self.journal {
-            for job in journal.jobs.values_mut() {
-                if matches!(job.state, JobState::Failed(_)) {
-                    job.state = JobState::Pending;
-                }
-            }
-            self.retry_pending = false;
-            self.controls_dirty = true;
+        if let Some(journal) = &self.journal {
+            self.retry_once
+                .extend(journal.jobs.iter().filter_map(|(source, job)| {
+                    matches!(job.state, JobState::Failed(_)).then_some(source.clone())
+                }));
         }
+        self.retry_pending = false;
     }
     pub fn error(&self) -> &str {
         &self.error
@@ -729,23 +775,24 @@ impl QueueSession {
     pub fn log(&self) -> &VecDeque<LogEntry> {
         &self.log
     }
+    fn set_journal(&mut self, journal: Journal) {
+        let (mut done, mut failed) = (0, 0);
+        for job in journal.jobs.values() {
+            match job.state {
+                JobState::Complete => done += 1,
+                JobState::Failed(_) => failed += 1,
+                JobState::Pending => {}
+            }
+        }
+        self.journal_counts = (done, journal.jobs.len(), failed);
+        self.journal = Some(journal);
+    }
     pub fn counts(&self) -> (usize, usize, usize) {
-        self.journal
-            .as_ref()
-            .map(|j| {
-                let done = j
-                    .jobs
-                    .values()
-                    .filter(|v| v.state == JobState::Complete)
-                    .count();
-                let failed = j
-                    .jobs
-                    .values()
-                    .filter(|v| matches!(v.state, JobState::Failed(_)))
-                    .count();
-                (done, j.jobs.len(), failed)
-            })
-            .unwrap_or((0, self.catalog.as_ref().map_or(0, |c| c.sources.len()), 0))
+        if self.journal.is_some() {
+            self.journal_counts
+        } else {
+            (0, self.catalog.as_ref().map_or(0, |c| c.sources.len()), 0)
+        }
     }
     pub fn indicator(&self) -> Indicator {
         if self.active.is_some() {
@@ -773,6 +820,19 @@ impl QueueSession {
         self.hold
     }
     pub fn poll(&mut self) {
+        self.poll_active();
+        self.schedule();
+        if self.active.is_none() {
+            self.awake = None;
+        }
+    }
+    pub(crate) fn drain_active(&mut self) {
+        self.poll_active();
+        if self.active.is_none() {
+            self.awake = None;
+        }
+    }
+    fn poll_active(&mut self) {
         let mut result = None;
         let mut loaded_mode = None;
         let mut saved_mode = None;
@@ -787,6 +847,9 @@ impl QueueSession {
                         LogEntry {
                             source: source.clone(),
                             text: Some(text),
+                            category: LogCategory::Transcript,
+                            status: LogStatus::Active,
+                            error: None,
                         },
                     );
                 }
@@ -861,6 +924,9 @@ impl QueueSession {
                             LogEntry {
                                 source: source.clone(),
                                 text: Some(text),
+                                category: LogCategory::Transcript,
+                                status: LogStatus::Active,
+                                error: None,
                             },
                         );
                     }
@@ -869,18 +935,47 @@ impl QueueSession {
                     Ok((journal, receipt)) => {
                         if !active.planning
                             && let Some(source) = &self.current
-                            && journal
+                        {
+                            let job_state = journal.jobs.get(source).map(|job| &job.state);
+                            let (status, category, error) = match job_state {
+                                Some(JobState::Complete) => {
+                                    (LogStatus::Completed, LogCategory::Information, None)
+                                }
+                                Some(JobState::Failed(error)) => {
+                                    (LogStatus::Failed, LogCategory::Error, Some(error.clone()))
+                                }
+                                _ => (LogStatus::Completed, LogCategory::Information, None),
+                            };
+                            for entry in self.log.iter_mut().filter(|entry| {
+                                &entry.source == source
+                                    && entry.text.is_some()
+                                    && entry.status == LogStatus::Active
+                            }) {
+                                entry.status = status;
+                            }
+                            if let Some(entry) = self.log.iter_mut().rev().find(|entry| {
+                                &entry.source == source
+                                    && entry.text.is_none()
+                                    && entry.status == LogStatus::Active
+                            }) {
+                                entry.status = status;
+                                entry.category = category;
+                                entry.error = error;
+                            }
+                            if journal
                                 .jobs
                                 .get(source)
                                 .is_some_and(|job| matches!(job.state, JobState::Complete))
-                        {
-                            self.forced.remove(source);
+                            {
+                                self.forced.remove(source);
+                            }
+                            self.retry_once.remove(source);
                         }
                         if active.planning && !self.mode_loaded {
                             self.mode.store(journal.mode.byte(), Ordering::Relaxed);
                             self.mode_loaded = true;
                         }
-                        self.journal = Some(journal);
+                        self.set_journal(journal);
                         if receipt.is_some() {
                             self.last = receipt;
                         }
@@ -889,16 +984,35 @@ impl QueueSession {
                     Err(_) if active.cancel.load(Ordering::Relaxed) && active.planning => {
                         self.reconcile = true
                     }
-                    Err(error) => self.error = error,
+                    Err(error) => {
+                        if !active.planning
+                            && let Some(source) = &self.current
+                        {
+                            for entry in self.log.iter_mut().filter(|entry| {
+                                &entry.source == source
+                                    && entry.text.is_some()
+                                    && entry.status == LogStatus::Active
+                            }) {
+                                entry.status = LogStatus::Failed;
+                            }
+                            if let Some(entry) = self.log.iter_mut().rev().find(|entry| {
+                                &entry.source == source
+                                    && entry.text.is_none()
+                                    && entry.status == LogStatus::Active
+                            }) {
+                                entry.status = LogStatus::Failed;
+                                entry.category = LogCategory::Error;
+                                entry.error = Some(error.clone());
+                            }
+                            self.retry_once.remove(source);
+                        }
+                        self.error = error;
+                    }
                 }
             }
             self.current = None;
         }
         self.apply_retry();
-        self.schedule();
-        if self.active.is_none() {
-            self.awake = None;
-        }
     }
     fn schedule(&mut self) {
         if self.closed || self.active.is_some() || !self.error.is_empty() {
@@ -1019,7 +1133,9 @@ impl QueueSession {
             return;
         };
         let Some(key) = journal.jobs.iter().find_map(|(key, j)| {
-            if j.state == JobState::Pending {
+            if j.state == JobState::Pending
+                || (self.retry_once.contains(key) && matches!(j.state, JobState::Failed(_)))
+            {
                 Some(key.clone())
             } else {
                 None
@@ -1053,6 +1169,9 @@ impl QueueSession {
             LogEntry {
                 source: key.clone(),
                 text: None,
+                category: LogCategory::Status,
+                status: LogStatus::Active,
+                error: None,
             },
         );
         let findings = Arc::new(Mutex::new(VecDeque::new()));
@@ -1064,16 +1183,15 @@ impl QueueSession {
             planning: false,
             findings: findings.clone(),
         });
-        let force = self.forced.contains(&key);
+        let force = self.forced.contains(&key) || self.retry_once.contains(&key);
         let worker = std::thread::spawn(move || {
             let _lease = lease;
             let notify = |mut p: WorkProgress| {
                 if let Some(text) = p.finding.take()
                     && !text.trim().is_empty()
                 {
-                    let text = text.chars().take(2000).collect();
                     let mut pending = findings.lock().unwrap_or_else(|e| e.into_inner());
-                    push_bounded(&mut pending, text);
+                    pending.push_back(text);
                 }
                 let _ = tx.try_send(Event::Progress(p));
             };
@@ -1247,6 +1365,11 @@ mod tests {
                         finding: Some(format!("Segment {i}")),
                     });
                 }
+                progress(WorkProgress {
+                    phase: Phase::Transcribing,
+                    fraction: 1.,
+                    finding: Some("L".repeat(5000)),
+                });
             }
             if let Some(store) = &self.fail_save {
                 store.fail_journal.store(true, Ordering::SeqCst);
@@ -2097,7 +2220,7 @@ mod tests {
         }
     }
     #[test]
-    fn live_findings_are_fifo_bounded_and_library_switch_discards_history() {
+    fn live_findings_are_fifo_unbounded_and_library_switch_discards_history() {
         let (mut queue, _, _, _) = setup();
         queue.set_model(Some(choice()));
         let sources = (0..24).map(|i| candidate(&format!("{i:02}.wav"))).collect();
@@ -2108,10 +2231,10 @@ mod tests {
             .iter()
             .filter(|e| e.text.is_some())
             .collect::<Vec<_>>();
-        assert_eq!(findings.len(), 16);
-        assert!(findings[0].source.as_str().ends_with("08.wav"));
-        assert!(findings[15].source.as_str().ends_with("23.wav"));
-        assert!(queue.log().len() <= 33);
+        assert_eq!(findings.len(), 24);
+        assert!(findings[0].source.as_str().ends_with("00.wav"));
+        assert!(findings[23].source.as_str().ends_with("23.wav"));
+        assert!(queue.log().len() >= 48);
         assert!(
             queue
                 .log()
@@ -2124,11 +2247,14 @@ mod tests {
                 LogEntry {
                     source: candidate(&format!("silent-{i}.wav")).source,
                     text: None,
+                    category: LogCategory::Status,
+                    status: LogStatus::Completed,
+                    error: None,
                 },
             );
         }
-        assert_eq!(queue.log().iter().filter(|e| e.text.is_some()).count(), 16);
-        assert!(queue.log().len() <= 33);
+        assert_eq!(queue.log().iter().filter(|e| e.text.is_some()).count(), 24);
+        assert!(queue.log().len() >= 148);
         queue.sync(Path::new("/other"), vec![], true);
         assert!(queue.log().is_empty());
         queue.reset();
@@ -2136,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_segment_bursts_retain_last_sixteen_without_a_ui_poll() {
+    fn fast_segment_bursts_retain_every_unbounded_finding_without_a_ui_poll() {
         let (mut queue, store, _, _) = setup();
         queue.set_model(Some(choice()));
         queue.sync(Path::new("/library"), vec![candidate("burst.wav")], true);
@@ -2152,9 +2278,15 @@ mod tests {
             .iter()
             .filter_map(|e| e.text.as_deref())
             .collect::<Vec<_>>();
-        assert_eq!(findings.len(), 16);
-        assert_eq!(findings[0], "Segment 84");
-        assert_eq!(findings[15], "Segment 99");
+        assert_eq!(findings.len(), 102);
+        assert_eq!(findings[0], "Erkannter Text");
+        assert_eq!(findings[1], "Segment 0");
+        assert_eq!(findings[100], "Segment 99");
+        assert_eq!(
+            findings[101].len(),
+            5000,
+            "long transcript findings are not truncated"
+        );
     }
 
     #[test]
@@ -2232,9 +2364,40 @@ mod tests {
         until(&mut queue, |q| !q.busy() && q.counts().2 == 1);
         released(&power);
         assert!(store.texts.lock().unwrap().is_empty());
+        let failed_source = candidate("a.wav").source;
+        assert!(matches!(
+            store.journals.lock().unwrap()[Path::new("/library")].jobs[&failed_source].state,
+            JobState::Failed(_)
+        ));
+        assert!(queue.log().iter().any(|entry| {
+            entry.source == failed_source
+                && entry.text.is_none()
+                && entry.category == LogCategory::Error
+                && entry.status == LogStatus::Failed
+        }));
         queue.retry_failed();
+        assert!(
+            matches!(
+                queue.journal.as_ref().unwrap().jobs[&failed_source].state,
+                JobState::Failed(_)
+            ),
+            "manual retry request must not rewrite persistent queue progress before work starts"
+        );
+        assert!(
+            matches!(
+                store.journals.lock().unwrap()[Path::new("/library")].jobs[&failed_source].state,
+                JobState::Failed(_)
+            ),
+            "failed journal entry remains stored until the retry returns"
+        );
         until(&mut queue, |q| !q.busy() && q.counts() == (1, 1, 0));
         assert_eq!(engine.calls.load(Ordering::SeqCst), 2);
+        assert!(queue.log().iter().any(|entry| {
+            entry.source == failed_source
+                && entry.text.is_none()
+                && entry.category == LogCategory::Information
+                && entry.status == LogStatus::Completed
+        }));
     }
     #[test]
     fn one_bad_file_does_not_block_others_and_dropping_or_switching_context_cancels_old_work() {

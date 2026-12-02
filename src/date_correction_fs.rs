@@ -50,6 +50,7 @@ pub(crate) fn parse_index(value: &str) -> Result<CaptureTime, String> {
 }
 impl Repository for CaptureDates {
     fn load(&self, root: &Path) -> Result<Catalog, String> {
+        let _operation = crate::diagnostics::operation(root, "dates.sqlite_cache_read");
         relocation::recover(self, root)?;
         self.database
             .read(root, |db| {
@@ -153,75 +154,6 @@ impl Repository for CaptureDates {
 }
 
 /// Source reconciliation is admitted only as part of the existing metadata queue stage.
-pub(crate) fn reconcile(
-    root: &Path,
-    database: &Database,
-    priority: &photosuite_application::work_priority::WorkPriority,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let mut dates = Catalog::new();
-    let mut revisions = Vec::new();
-    media_records_fs::visit(root, stop, priority, |file, record, _| {
-        let path = media_records_fs::path(root, &file, false)?;
-        let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        revisions.push((
-            path,
-            metadata.len(),
-            metadata.modified().map_err(|e| e.to_string())?,
-        ));
-        if let Some(date) = record.corrected_date()? {
-            dates.insert(file, date);
-        }
-        Ok(())
-    })?;
-    database.transaction(root, |tx| {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(library_db::invalid("Abgebrochen"));
-        }
-        for (path, len, modified) in &revisions {
-            let metadata = std::fs::symlink_metadata(path)
-                .map_err(|error| library_db::invalid(error.to_string()))?;
-            let current_modified = metadata.modified()
-                .map_err(|error| library_db::invalid(error.to_string()))?;
-            if !metadata.is_file()
-                || metadata.file_type().is_symlink()
-                || metadata.len() != *len
-                || current_modified != *modified
-            {
-                return Err(library_db::invalid(
-                    "Medien-YAML während der Datumsprüfung geändert; erneut versuchen",
-                ));
-            }
-        }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS capture_date_overrides(media_path TEXT PRIMARY KEY REFERENCES media(path) ON DELETE CASCADE) STRICT; DELETE FROM capture_date_overrides;",
-        )?;
-        tx.execute("UPDATE media SET reference_at=recorded_at WHERE kind IN ('photo','video')", [])?;
-        for (file, date) in &dates {
-            project(tx, file, date, root)?;
-        }
-        tx.execute(
-            "UPDATE media SET reference_at=(SELECT m.reference_at FROM audio_comments c JOIN media m ON m.path=c.photo_path WHERE c.audio_path=media.path) WHERE path IN (SELECT audio_path FROM audio_comments)",
-            [],
-        )?;
-        Ok(())
-    })
-}
-
-pub(crate) fn ensure_projection(
-    root: &Path,
-    database: &Database,
-    priority: &photosuite_application::work_priority::WorkPriority,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let ready=database.read(root,|db|db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='capture_date_overrides' AND type='table')",[],|r|r.get::<_,bool>(0)))?;
-    if ready {
-        Ok(())
-    } else {
-        reconcile(root, database, priority, stop)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

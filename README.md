@@ -16,7 +16,7 @@ PhotoSuite macht deine nach **Jahr und Monat** geordnete Sammlung durchsuchbar �
 - **Bibliothekswechsel:** fünf zuletzt geöffnete andere Sammlungen direkt auf der Startseite öffnen – auch bei nicht verfügbarem Datenträger.
 - **Audio-Diary:** gemeinsame Zeitachse mit Abschnitten proportional zur Aufnahmedauer, sofortiger Anzeige aus SQLite, geordnetem Hintergrundabgleich und fünf zeitlich passenden Fotos.
 - **Gesprochene Kommentare:** direkt in der Großansicht oder im Aufnahmedialog zum Foto aufnehmen, bei Bildwechsel automatisch speichern und weiter aufnehmen, Mikrofon wählen, Pegel beobachten und vor dem Speichern vorhören.
-- **Lokale Transkription:** Audio und Video automatisch mit Whisper verschriftlichen; Modell und Sprache appweit wählen, Verarbeitung startet automatisch; alle Schritte erscheinen als automatisch einklappbare Informationskacheln, sind einzeln wiederholbar und lassen sich per Pause-/Play-Button steuern. Ergebnisse liegen in den Medien-YAMLs.
+- **Lokale Transkription:** Audio und Video automatisch mit Whisper verschriftlichen; Modell und Sprache appweit wählen, Verarbeitung startet automatisch; Die Queue zeigt pro Schritt eine Zeile mit Zähler, Status und Wiederholen rechts. Pro UTC-Tag aktualisiert die Tageswartung einen Bereich der geöffneten Bibliothek. Das sitzungsgebundene Ergebnislog filtert Status, Informationen, Fehler und Transkripte. Ergebnisse liegen in den Medien-YAMLs.
 - **Tags und Filter:** mehrere Tags pro Datei, kombinierbare Tagfilter in der Seitenleiste und Tags bereits beim Import. Neue Zuordnungen erscheinen automatisch.
 - **Kontrollierter Import:** Prüflauf, kompakte Ergebnisse, datumsbasierte Namen mit gekennzeichnetem Dateisystem-Fallback, farbige Ergebnisse, optionale Fotoablage unter `Jahr/scans`, Kollisionsprüfung und separate Prüfung von Bildduplikaten.
 - **Native Bedienung:** macOS-Menüs, Tastenkürzel und bibliotheksbezogene Einstellungen; die letzte Bibliothek wird beim Start wieder geöffnet. Langsame Datenträger erhalten einen Wartedialog mit Wiederholung, Abbruch und alternativer Bibliothekswahl.
@@ -93,13 +93,13 @@ cargo build --workspace
 ```
 
 - [Benutzerhandbuch](docs/USER_GUIDE.md)
-- [Architekturdokumentation](docs/ARCHITECTURE.md) und [Architekturreview](docs/ARCHITECTURE_REVIEW.md)
+- [Architekturübersicht](docs/ARCHITECTURE.md)
 - [Designsystem](docs/DESIGN.md) und [Screenshot-Dokumentation](docs/screenshots/README.md)
 - [Projektregeln](AGENTS.md)
 
 **Lizenz:** [GNU GPL v3](LICENSE).
 
-Unter **PhotoSuite → Settings… → Geodaten** lässt sich GeoNames cities500 für alle Bibliotheken herunterladen, prüfen und in eine lokale SQLite-Ortsdatenbank mit räumlichem Index importieren. Der Dialog zeigt ZIP-/Importstatus, Ortszahl, Speicherorte und Fortschritt und bietet einen erneuten Import an. Fotos mit erkannten GPS-Koordinaten zeigen einen anklickbaren Globus. Der eingeklappte **Orte**-Baum zeigt Länder, Regionen und Orte mit Medienzahlen. Mehrere Ortsauswahlen gelten per ODER, zusätzlich zu Tags und Zeitraum. Rechtsklick auf ein Land klappt bei Bedarf alle Ebenen auf oder zu. Rechtsklick → Ort anzeigen… funktioniert auch in der Großansicht. Die lokale Suche nennt den nächstgelegenen Ort; Geo-Ergebnisse bleiben ausschließlich im rekonstruierbaren SQLite-Cache. Die Hintergrundverarbeitung arbeitet nacheinander: Audiobestand und Dauern, fehlende Medienzuordnungen, Audio-Jahresblöcke, GPS/Orte und zuletzt Transkription; das kompakte Verarbeitungspopup zeigt Fortschritt und Steuerung sowie getrennte Ansichten für Fehler, Live-Texte und Details.
+Unter **PhotoSuite → Settings… → Geodaten** lässt sich GeoNames cities500 für alle Bibliotheken herunterladen, prüfen und in eine lokale SQLite-Ortsdatenbank mit räumlichem Index importieren. Der Dialog zeigt ZIP-/Importstatus, Ortszahl, Speicherorte und Fortschritt und bietet einen erneuten Import an. Fotos mit erkannten GPS-Koordinaten zeigen einen anklickbaren Globus. Der eingeklappte **Orte**-Baum zeigt Länder, Regionen und Orte mit Medienzahlen. Mehrere Ortsauswahlen gelten per ODER, zusätzlich zu Tags und Zeitraum. Rechtsklick auf ein Land klappt bei Bedarf alle Ebenen auf oder zu. Rechtsklick → Ort anzeigen… funktioniert auch in der Großansicht. Die lokale Suche nennt den nächstgelegenen Ort; Geo-Ergebnisse bleiben ausschließlich im rekonstruierbaren SQLite-Cache. Die Hintergrundverarbeitung arbeitet nacheinander: Audiobestand und Dauern, fehlende Medienzuordnungen, Audio-Jahresblöcke, GPS/Orte und zuletzt Transkription. Das kompakte Verarbeitungspopup zeigt Fortschritt, Steuerung und getrennte Ansichten für Fehler und das filterbare Ergebnislog.
 
 Bei gleichnamigen Dateien in unterschiedlichen Medienordnern bekommt eine kollidierende YAML einen stabilen `.path-…`-Zusatz. Vorhandene fremde Metadaten bleiben erhalten. Auch beim Start mit `cargo run --release` wird das PhotoSuite-Symbol im macOS-Dock verwendet.
 

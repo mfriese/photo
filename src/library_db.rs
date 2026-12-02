@@ -2,7 +2,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::{path::Path, sync::Mutex, time::Duration};
 pub const FILE: &str = "yaml/library.sqlite";
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
 // Covers all connections, including independent adapters and database replacement.
 static ACCESS: Mutex<()> = Mutex::new(());
 #[derive(Default)]
@@ -25,6 +25,48 @@ impl Section {
 pub fn invalid(message: impl Into<String>) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(message.into())))
 }
+const SQLITE_ADMISSION_TIMEOUT: Duration = Duration::from_millis(1500);
+const ACCESS_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn schema_header(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    // pragma_* table access opens a read snapshot even before a normal table is read.
+    conn.query_row(
+        "SELECT user_version, application_id FROM pragma_user_version(), pragma_application_id()",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+fn retry_admission<T>(
+    root: &Path,
+    phase: &str,
+    mut action: impl FnMut() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    for delay_ms in [150, 350] {
+        match action() {
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(DatabaseBusy | DatabaseLocked)
+                ) =>
+            {
+                let operation = crate::diagnostics::current_operation()
+                    .map_or_else(|| "unscoped".into(), |(_, name)| name);
+                crate::diagnostics::event(
+                    root,
+                    format!(
+                        "database.lock.retry operation={operation} phase={phase} backoff_ms={delay_ms}"
+                    ),
+                );
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    action()
+}
+
 const DDL: &str = "
 CREATE TABLE index_state (
  id INTEGER PRIMARY KEY CHECK(id=1), instance TEXT NOT NULL,
@@ -84,7 +126,10 @@ CREATE VIEW media_overview AS SELECT m.path,m.kind,m.metadata_path,m.recorded_at
  (SELECT seconds FROM audio_durations WHERE media_path=m.path) AS audio_seconds
  FROM media m;
 CREATE VIEW transcription_overview AS SELECT source_path,record_path,status,error,source_bytes,source_modified FROM transcription_jobs;
-PRAGMA user_version=3;
+CREATE TABLE media_association_stage (
+ path TEXT PRIMARY KEY, stamp TEXT NOT NULL, owner TEXT NOT NULL, projection TEXT NOT NULL
+) STRICT;
+PRAGMA user_version=4;
 PRAGMA application_id=1347634516;
 ";
 impl Database {
@@ -119,6 +164,7 @@ impl Database {
             .and_then(|v| v.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |v| v.as_nanos() as u64);
         let mut callback = Some(f);
+        let mut initialized = false;
         loop {
             let result = READER.with(|reader| -> Result<Option<T>, String> {
                 let mut reader = reader.borrow_mut();
@@ -133,39 +179,43 @@ impl Database {
                             | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
                     )
                     .map_err(|e| e.to_string())?;
-                    conn.busy_timeout(Duration::from_secs(5))
+                    conn.busy_timeout(SQLITE_ADMISSION_TIMEOUT)
                         .map_err(|e| e.to_string())?;
                     *reader = Some((path.clone(), identity, conn));
                 }
                 let conn = &reader.as_ref().unwrap().2;
-                let version: i64 = conn
-                    .pragma_query_value(None, "user_version", |r| r.get(0))
-                    .map_err(|e| e.to_string())?;
-                let app: i64 = conn
-                    .pragma_query_value(None, "application_id", |r| r.get(0))
-                    .map_err(|e| e.to_string())?;
-                if app != 1347634516 {
-                    return Err("Keine PhotoSuite-Indexdatenbank".into());
-                }
-                if version == 2 {
+                // Acquire a read snapshot before invoking the caller. Only this admission can retry.
+                let (snapshot, version, app) = retry_admission(root, "read_snapshot", || {
+                    let snapshot = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+                    let (version, app) = schema_header(&snapshot)?;
+                    Ok((snapshot, version, app))
+                })
+                .map_err(|error| error.to_string())?;
+                if (version == 0 && app == 0) || (matches!(version, 2 | 3) && app == 1347634516) {
+                    drop(snapshot);
                     *reader = None;
                     return Ok(None);
+                }
+                if app != 1347634516 {
+                    return Err("Keine PhotoSuite-Indexdatenbank".into());
                 }
                 if version != SCHEMA {
                     return Err(
                         "Veraltetes oder fremdes Indexschema; Datenbank neu aufbauen".into(),
                     );
                 }
-                conn.execute_batch("BEGIN DEFERRED")
-                    .map_err(|e| e.to_string())?;
-                let result = callback.take().unwrap()(conn).map_err(|e| e.to_string());
-                let end = conn.execute_batch("ROLLBACK").map_err(|e| e.to_string());
+                let result = callback.take().unwrap()(&snapshot).map_err(|e| e.to_string());
+                let end = snapshot.rollback().map_err(|e| e.to_string());
                 end.and(result).map(Some)
             })?;
             if let Some(result) = result {
                 return Ok(result);
             }
+            if initialized {
+                return Err("Bibliotheksindex konnte nicht initialisiert werden".into());
+            }
             self.transaction(root, |_| Ok(()))?;
+            initialized = true;
         }
     }
     pub fn transaction<T>(
@@ -183,6 +233,19 @@ impl Database {
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     let waited = lock_started.elapsed();
+                    if waited >= ACCESS_TIMEOUT {
+                        crate::diagnostics::event(
+                            root,
+                            format!(
+                                "database.access_lock.timeout waited_ms={}",
+                                waited.as_millis()
+                            ),
+                        );
+                        return Err(
+                            "SQLite-Zugriff belegt: Zeitlimit für interne Datenbanksperre erreicht"
+                                .into(),
+                        );
+                    }
                     if waited >= Duration::from_secs(1)
                         && last_wait_report.is_none_or(|last: std::time::Instant| {
                             last.elapsed() >= Duration::from_secs(5)
@@ -229,7 +292,7 @@ impl Database {
                 .canonicalize()
                 .map_err(|e| e.to_string())?
                 .join("library.sqlite");
-            let mut conn = Connection::open_with_flags(
+            let conn = Connection::open_with_flags(
                 &canonical,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                     | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
@@ -237,15 +300,14 @@ impl Database {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
             .map_err(|e| format!("Bibliotheksindex nicht lesbar; Neuaufbau erforderlich: {e}"))?;
-            conn.busy_timeout(Duration::from_secs(5))
+            conn.busy_timeout(SQLITE_ADMISSION_TIMEOUT)
                 .map_err(|e| e.to_string())?;
-            conn.pragma_update(None, "foreign_keys", true)
-                .map_err(|e| e.to_string())?;
-            conn.pragma_update(None, "synchronous", "FULL")
-                .map_err(|e| e.to_string())?;
-            let version: i64 = conn
-                .pragma_query_value(None, "user_version", |r| r.get(0))
-                .map_err(|e| format!("Bibliotheksindex beschädigt; Neuaufbau erforderlich: {e}"))?;
+            let (version, app) = retry_admission(root, "write_header", || {
+                conn.pragma_update(None, "foreign_keys", true)?;
+                conn.pragma_update(None, "synchronous", "FULL")?;
+                schema_header(&conn)
+            })
+            .map_err(|e| format!("Bibliotheksindex konnte nicht geöffnet werden: {e}"))?;
             if version == 0 {
                 let tables:i64=conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0)).map_err(|e|e.to_string())?;
                 if tables != 0 {
@@ -253,27 +315,34 @@ impl Database {
                 }
                 conn.pragma_update(None, "journal_mode", "DELETE")
                     .map_err(|e| e.to_string())?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| e.to_string())?;
+                let tx = retry_admission(root, "schema_write", || {
+                    Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+                })
+                .map_err(|e| e.to_string())?;
                 tx.execute_batch(DDL).map_err(|e| e.to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
-            } else if version == 2 {
-                let app: i64 = conn
-                    .pragma_query_value(None, "application_id", |r| r.get(0))
-                    .map_err(|e| e.to_string())?;
+            } else if matches!(version, 2 | 3) {
                 if app != 1347634516 {
                     return Err("Keine PhotoSuite-Indexdatenbank".into());
                 }
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| e.to_string())?;
-                tx.execute_batch(
-                    "CREATE TABLE collection_inventory (path TEXT PRIMARY KEY) STRICT;
+                let tx = retry_admission(root, "schema_write", || {
+                    Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+                })
+                .map_err(|e| e.to_string())?;
+                if version == 2 {
+                    tx.execute_batch(
+                        "CREATE TABLE collection_inventory (path TEXT PRIMARY KEY) STRICT;
                  CREATE TABLE collection_inventory_state (
                    id INTEGER PRIMARY KEY CHECK(id=1), completed_at TEXT NOT NULL
-                 ) STRICT;
-                 PRAGMA user_version=3;",
+                 ) STRICT;",
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                tx.execute_batch(
+                    "CREATE TABLE media_association_stage (
+ path TEXT PRIMARY KEY, stamp TEXT NOT NULL, owner TEXT NOT NULL, projection TEXT NOT NULL
+) STRICT;
+                     PRAGMA user_version=4;",
                 )
                 .map_err(|e| e.to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
@@ -283,14 +352,14 @@ impl Database {
                         .into(),
                 );
             }
-            let app: i64 = conn
-                .pragma_query_value(None, "application_id", |r| r.get(0))
-                .map_err(|e| e.to_string())?;
-            if app != 1347634516 {
+            if version != 0 && app != 1347634516 {
                 return Err("Keine PhotoSuite-Indexdatenbank".into());
             }
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+            let tx = retry_admission(root, "begin_write", || {
+                Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+            })
+            .map_err(|e| e.to_string())?;
+            conn.busy_timeout(Duration::from_secs(5))
                 .map_err(|e| e.to_string())?;
             let result = f(&tx).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
@@ -521,7 +590,7 @@ impl Database {
 mod tests {
     use super::*;
     #[test]
-    fn schema_two_read_migrates_without_losing_existing_media_and_keeps_snapshot_unknown() {
+    fn frozen_sqlite_v2_migrates_without_losing_existing_media_and_keeps_snapshot_unknown() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("yaml")).unwrap();
         let connection = Connection::open(root.path().join(FILE)).unwrap();
@@ -545,13 +614,50 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(version, 3);
+            assert_eq!(version, 4);
             assert_eq!(paths, 1);
             assert!(!complete);
             Ok(())
         })
         .unwrap();
         assert!(db.collection_inventory(root.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn frozen_sqlite_v3_upgrade_keeps_media_inventory_and_existing_tags() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("yaml")).unwrap();
+        let db = Database;
+        let file = "2024/01/a.jpg";
+        let legacy = Connection::open(root.path().join(FILE)).unwrap();
+        legacy
+            .execute_batch(include_str!(
+                "../tests/fixtures/formats/sqlite/v3/library.sql"
+            ))
+            .unwrap();
+        drop(legacy);
+
+        db.read(root.path(), |reader| {
+            let version: i64 = reader.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let tags: String = reader.query_row(
+                "SELECT tag_name FROM media_tags WHERE media_path=?1",
+                [file],
+                |row| row.get(0),
+            )?;
+            let staged: usize =
+                reader.query_row("SELECT count(*) FROM media_association_stage", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(version, 4);
+            assert_eq!(tags, "existing");
+            assert_eq!(staged, 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            db.collection_inventory(root.path()).unwrap(),
+            Some(vec![file.to_owned()])
+        );
     }
 
     #[test]
@@ -620,6 +726,59 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
     }
+    #[test]
+    fn sqlite_lock_retry_recovers_and_never_replays_a_started_write() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let db = Database;
+        db.transaction(root.path(), |tx| {
+            tx.execute_batch("CREATE TABLE counter(value INTEGER);")
+        })
+        .unwrap();
+        let writer = Connection::open(root.path().join(FILE)).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let path = root.path();
+            let callback_calls = &calls;
+            let pending = scope.spawn(move || {
+                started.send(()).unwrap();
+                Database.transaction(path, |tx| {
+                    callback_calls.fetch_add(1, Ordering::Relaxed);
+                    tx.execute("INSERT INTO counter VALUES(1)", [])?;
+                    Ok(())
+                })
+            });
+            ready.recv().unwrap();
+            std::thread::sleep(SQLITE_ADMISSION_TIMEOUT + Duration::from_millis(100));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            writer.execute_batch("ROLLBACK").unwrap();
+            pending.join().unwrap().unwrap();
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let error = db.transaction(root.path(), |tx| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            tx.execute("INSERT INTO counter VALUES(2)", [])?;
+            Err::<(), _>(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        });
+        assert!(error.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            db.read(root.path(), |r| r.query_row(
+                "SELECT sum(value) FROM counter",
+                [],
+                |row| row.get::<_, i64>(0)
+            ))
+            .unwrap(),
+            1
+        );
+    }
+
     #[test]
     fn transaction_rollback_and_constraints_preserve_published_revision() {
         let root = tempfile::tempdir().unwrap();
