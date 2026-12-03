@@ -19,6 +19,7 @@ mod startup;
 mod tag_filter;
 mod tags;
 mod transcription_control;
+mod transcripts;
 mod viewer;
 mod wall;
 use crate::domain::Media;
@@ -63,6 +64,7 @@ pub struct Suite {
     help_open: bool,
     audio_library_revision: u64,
     audio_header: audio_header::AudioHeader,
+    transcripts: transcripts::Window,
     audio_preparation: photosuite_application::diary_preparation::AudioPreparation,
     viewer_audio: audio_header::AudioHeader,
     organization: photosuite_application::organization::OrganizationSession,
@@ -179,6 +181,7 @@ impl Suite {
         self.preferences.library_scope = None;
         self.storyboard.clear();
         self.remember_after_scan = !remember;
+        self.transcripts.close();
         self.root = Some(path.clone());
         crate::diagnostics::event(
             &path,
@@ -482,6 +485,7 @@ impl eframe::App for Suite {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.processing_repeats.clear();
         self.maintenance_rotation.shutdown();
+        self.transcripts.close();
         self.diary.cancel();
         let _ = self
             .services
@@ -617,6 +621,13 @@ impl eframe::App for Suite {
         }
         self.diary.poll(self.services.audio_player.as_ref());
         self.poll_audio_player(ctx);
+        #[cfg(target_os = "macos")]
+        self.transcripts.poll(
+            ctx,
+            self.root.as_deref(),
+            self.comments.catalog(),
+            self.services.audio_source.clone(),
+        );
         if self.diary.is_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -944,6 +955,7 @@ pub fn create(
         ),
         audio_library_revision: 0,
         audio_header: Default::default(),
+        transcripts: Default::default(),
         audio_preparation: photosuite_application::diary_preparation::AudioPreparation::with_cache(
             services.audio_source.clone(),
             services.work_priority.clone(),

@@ -41,6 +41,12 @@ int photosuite_audio_transport_state(unsigned long long session,double *fraction
 // Commands: 0 toggle, 1 seek normalized [0,1], 2 show existing window, 3 stop, 4 restore All and play.
 int photosuite_audio_control(unsigned long long session,int command,double fraction);
 
+// Main thread. Visits the captured player queue synchronously; pointers are only valid during the call.
+unsigned long long photosuite_audio_transcript_take(void *context,void (*visit)(void *,const char *,double));
+int photosuite_audio_transcript_active(unsigned long long request);
+void photosuite_audio_transcript_publish(unsigned long long request,const unsigned char *text,size_t length,const char *status);
+void photosuite_audio_transcript_close(void);
+
 // Recorder is opaque/retained. Commands are serialized internally; no UI-thread I/O.
 // Destroy schedules cancellation; only its own temporary recording directory is removed.
 void *photosuite_comment_recorder_create(void);

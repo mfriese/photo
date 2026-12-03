@@ -44,6 +44,10 @@ impl TranscriptDto {
                 .collect(),
         }
     }
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
     pub fn value(&self) -> Result<Transcript, String> {
         let status = match self.status.as_str() {
             "complete" => TranscriptStatus::Complete,

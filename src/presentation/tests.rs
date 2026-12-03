@@ -227,6 +227,7 @@ pub(super) fn test_suite() -> Suite {
         audio_library: photosuite_application::audio_library::Session::new(None),
         audio_library_revision: 0,
         audio_header: Default::default(),
+        transcripts: Default::default(),
         audio_preparation: photosuite_application::diary_preparation::AudioPreparation::new(
             adapters.clone(),
             Default::default(),

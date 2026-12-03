@@ -63,6 +63,137 @@ static NSImage *PSAudioSymbolImage(PSAudioSymbol symbol){
     else {NSImage *muted=[NSImage imageWithSize:NSMakeSize(18,18) flipped:NO drawingHandler:^BOOL(NSRect rect){[self.image drawInRect:rect];[PS_THEME_DISABLED_TEXT setFill];NSRectFillUsingOperation(rect,NSCompositingOperationSourceIn);return YES;}];[muted drawInRect:icon];}
 }
 @end
+// The transcript window owns the selection captured by the button, independently of playback.
+@interface PSTranscriptWindow : NSWindowController <NSWindowDelegate>
+@property(nonatomic,strong) NSTextView *text;
+@property(nonatomic,strong) NSButton *exportButton;
+@property(nonatomic,strong) NSTextField *statusLabel;
+@property(nonatomic,copy) NSArray<PSAudioClipViewModel *> *pendingClips;
+@property(nonatomic) unsigned long long requestID;
+@end
+
+static PSTranscriptWindow *PSTranscript;
+static unsigned long long PSNextTranscript;
+
+static BOOL PSWriteTranscript(NSString *text, NSURL *url, NSError **error) {
+    return [text writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:error];
+}
+
+@implementation PSTranscriptWindow
+- (void)exportTranscript:(id)sender {
+    NSString *text=[self.text.string copy];
+    if(!self.exportButton.enabled || text.length==0 || self.window.attachedSheet)return;
+
+    NSSavePanel *panel=[NSSavePanel savePanel];
+    panel.title=@"Transkripte exportieren";
+    panel.nameFieldStringValue=@"Transkripte.txt";
+    panel.allowedFileTypes=@[@"txt"];
+    panel.allowsOtherFileTypes=NO;
+    panel.canCreateDirectories=YES;
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response){
+        if(response!=NSModalResponseOK)return;
+        NSError *error=nil;
+        if(PSWriteTranscript(text,panel.URL,&error))return;
+
+        NSAlert *alert=[NSAlert new];
+        alert.alertStyle=NSAlertStyleWarning;
+        alert.messageText=@"Transkripte konnten nicht gespeichert werden.";
+        alert.informativeText=error.localizedDescription ?: @"Unbekannter Schreibfehler";
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    }];
+}
+- (void)windowWillClose:(NSNotification *)notification {
+    self.pendingClips=nil;
+    self.requestID=0;
+    self.text.string=@"";
+    self.exportButton.enabled=NO;
+}
+@end
+
+static void PSShowTranscripts(NSString *period, NSArray<PSAudioClipViewModel *> *clips) {
+    if(!PSTranscript){
+        NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,720,540)
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable
+            backing:NSBackingStoreBuffered defer:NO];
+        window.releasedWhenClosed=NO;
+        window.level=NSFloatingWindowLevel;
+        window.hidesOnDeactivate=YES;
+        window.minSize=NSMakeSize(360,220);
+        window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        PSTranscript=[[PSTranscriptWindow alloc] initWithWindow:window];
+        window.delegate=PSTranscript;
+        NSView *view=window.contentView;
+        NSTextField *status=[NSTextField labelWithString:@""];
+        status.frame=NSMakeRect(16,510,516,20);
+        status.lineBreakMode=NSLineBreakByTruncatingTail;
+        status.autoresizingMask=NSViewWidthSizable|NSViewMinYMargin;
+        [view addSubview:status];
+        PSTranscript.statusLabel=status;
+
+        NSButton *exportButton=[NSButton buttonWithTitle:@"Als TXT exportieren …"
+            target:PSTranscript action:@selector(exportTranscript:)];
+        exportButton.frame=NSMakeRect(544,505,160,29);
+        exportButton.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
+        [view addSubview:exportButton];
+        PSTranscript.exportButton=exportButton;
+
+        NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,720,500)];
+        scroll.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
+        scroll.hasVerticalScroller=YES;
+        NSTextView *text=[[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
+        text.editable=NO;
+        text.selectable=YES;
+        text.richText=NO;
+        text.font=[NSFont systemFontOfSize:14];
+        text.textContainerInset=NSMakeSize(16,12);
+        text.verticallyResizable=YES;
+        text.autoresizingMask=NSViewWidthSizable;
+        text.textContainer.widthTracksTextView=YES;
+        scroll.documentView=text;
+        [view addSubview:scroll];
+        PSTranscript.text=text;
+        [window center];
+    }
+    PSTranscript.requestID=++PSNextTranscript;
+    PSTranscript.pendingClips=clips;
+    PSTranscript.window.title=[NSString stringWithFormat:@"%@ · Transkripte",period];
+    PSTranscript.text.string=@"";
+    PSTranscript.exportButton.enabled=NO;
+    PSTranscript.statusLabel.stringValue=@"Transkripte werden geladen …";
+    [PSTranscript.window makeKeyAndOrderFront:nil];
+    [PSTranscript.window makeFirstResponder:PSTranscript.text];
+}
+
+unsigned long long photosuite_audio_transcript_take(void *context,
+        void (*visit)(void *,const char *,double)) {
+    if(![NSThread isMainThread] || !PSTranscript.pendingClips)return 0;
+    NSArray<PSAudioClipViewModel *> *clips=PSTranscript.pendingClips;
+    PSTranscript.pendingClips=nil;
+    for(PSAudioClipViewModel *clip in clips){
+        visit(context,clip.path.fileSystemRepresentation,clip.recordedAt);
+    }
+    return PSTranscript.requestID;
+}
+
+int photosuite_audio_transcript_active(unsigned long long request) {
+    return [NSThread isMainThread] && request!=0 && PSTranscript.requestID==request;
+}
+
+void photosuite_audio_transcript_publish(unsigned long long request,const unsigned char *text,
+        size_t length,const char *status) {
+    if(!photosuite_audio_transcript_active(request))return;
+    PSTranscript.text.string=[[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding] ?: @"";
+    PSTranscript.statusLabel.stringValue=[NSString stringWithUTF8String:status] ?: @"";
+    PSTranscript.exportButton.enabled=PSTranscript.text.string.length>0;
+    [PSTranscript.text scrollRangeToVisible:NSMakeRange(0,0)];
+}
+
+void photosuite_audio_transcript_close(void) {
+    if(![NSThread isMainThread] || !PSTranscript)return;
+    [PSTranscript close];
+    PSTranscript=nil;
+}
+
 @interface PSAudioController : NSWindowController <NSWindowDelegate, NSTableViewDataSource>
 @property(nonatomic,strong) PSAudioTransport *transport;
 @property(nonatomic,strong) PSAudioTimeline *timeline;
@@ -111,6 +242,9 @@ static unsigned long long PSNextPhotoSession=0;
     if([column.identifier isEqualToString:@"file"])return clip.path.lastPathComponent;
     double value=[column.identifier isEqualToString:@"reference"]?clip.recordedAt:clip.actualRecordedAt;
     return isfinite(value)?[NSString stringWithFormat:@"%@ %@",PSAudioDateText(value),PSAudioClockText(value)]:@"Unbekannt";
+}
+- (void)showTranscripts:(id)sender {
+    PSShowTranscripts(self.periodLabel,self.timeline.clips);
 }
 - (void)playSelectedFile:(id)sender {
     NSInteger row=self.fileTable.clickedRow;if(row<0||(NSUInteger)row>=self.timeline.clips.count)return;
@@ -304,6 +438,10 @@ int photosuite_audio_open_mode(const char **paths,const char **labels,const doub
         [NSLayoutConstraint activateConstraints:@[[buttons.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],[buttons.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-202],[buttons.widthAnchor constraintEqualToConstant:154],[buttons.heightAnchor constraintEqualToConstant:34]]];
         for(NSView *button in buttons.arrangedSubviews){[NSLayoutConstraint activateConstraints:@[[button.widthAnchor constraintEqualToConstant:34],[button.heightAnchor constraintEqualToConstant:34]]];}
         NSSlider *volume=[NSSlider sliderWithValue:0.8 minValue:0 maxValue:1 target:controller action:@selector(volume:)];volume.frame=NSMakeRect(615,29,105,20);volume.autoresizingMask=NSViewMinXMargin;volume.toolTip=@"Lautstärke";[view addSubview:volume];
+        NSButton *transcripts=[NSButton buttonWithTitle:@"Transkripte" target:controller action:@selector(showTranscripts:)];
+        transcripts.frame=NSMakeRect(20,25,104,28);
+        transcripts.autoresizingMask=NSViewMaxXMargin;
+        [view addSubview:transcripts];
         // Upper player keeps its compact geometry; the file list occupies the lower area.
         for(NSView *child in [view.subviews copy])if(child!=buttons){NSRect frame=child.frame;frame.origin.y+=180;child.frame=frame;child.autoresizingMask|=NSViewMinYMargin;}
         NSBox *separator=[[NSBox alloc] initWithFrame:NSMakeRect(20,190,view.bounds.size.width-40,1)];separator.boxType=NSBoxSeparator;separator.autoresizingMask=NSViewWidthSizable;[view addSubview:separator];

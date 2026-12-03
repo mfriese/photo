@@ -1,6 +1,10 @@
 // Automated integration: a real AVFoundation composition, seek across files and cleanup.
 #import "../native/audio.m"
 #include <assert.h>
+static void countTranscriptClip(void *context,const char *path,double date) {
+    assert(path && *path);
+    ++*(size_t *)context;
+}
 static void pump(double seconds) {
     NSDate *end=[NSDate dateWithTimeIntervalSinceNow:seconds];
     while ([end timeIntervalSinceNow]>0) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
@@ -246,12 +250,51 @@ int main(int argc,char **argv) {
         assert(compact.transport.player.currentItem==retained);
         compact.categoryControl.selectedSegment=1;[compact categoryChanged:compact.categoryControl];
         assert(compact.timeline.clips.count==0&&!compact.transport.wantsPlay);
+        NSButton *transcripts=nil;
+        for(NSView *view in compact.window.contentView.subviews){
+            if([view isKindOfClass:NSButton.class] && [[(NSButton *)view title] isEqualToString:@"Transkripte"])transcripts=(NSButton *)view;
+        }
+        assert(transcripts);
+        [NSApp sendAction:transcripts.action to:transcripts.target from:transcripts];
+        size_t transcriptCount=0;
+        unsigned long long transcriptRequest=photosuite_audio_transcript_take(&transcriptCount,countTranscriptClip);
+        assert(transcriptRequest!=0 && transcriptCount==0);
+        assert(photosuite_audio_transcript_take(&transcriptCount,countTranscriptClip)==0);
+        assert(PSTranscript.text.selectable && !PSTranscript.text.editable);
+        assert(!PSTranscript.exportButton.enabled);
+
         assert([compact numberOfRowsInTableView:compact.fileTable]==0);
         assert(!compact.playButton.enabled&&!compact.recordButton.enabled);
         assert(compact.playButton.image==PSAudioSymbolImage(PSAudioPlay));
         assert((photosuite_audio_state(embedded)&8)!=0);
         assert(photosuite_audio_control(embedded,4,0)==0);
         assert(compact.category==0&&compact.timeline.clips.count==compact.sourceClips.count);
+        [NSApp sendAction:transcripts.action to:transcripts.target from:transcripts];
+        unsigned long long newTranscriptRequest=photosuite_audio_transcript_take(&transcriptCount,countTranscriptClip);
+        assert(newTranscriptRequest!=transcriptRequest && transcriptCount==compact.timeline.clips.count);
+        const unsigned char document[]="=== 14.08.2024 ===";
+        photosuite_audio_transcript_publish(transcriptRequest,document,sizeof(document)-1,"");
+        assert(PSTranscript.text.string.length==0);
+        photosuite_audio_transcript_publish(newTranscriptRequest,document,sizeof(document)-1,"");
+        assert([PSTranscript.text.string isEqualToString:@"=== 14.08.2024 ==="]);
+        assert(PSTranscript.exportButton.enabled);
+        NSString *exportText=@"=== 14.08.2024 ===\n\nGrüße aus Köln 🎙\n";
+        NSURL *exportURL=[[NSURL fileURLWithPath:PSAudioPath(argv[1])] URLByAppendingPathExtension:@"txt"];
+        NSError *exportError=nil;
+        assert(PSWriteTranscript(exportText,exportURL,&exportError));
+        NSData *exported=[NSData dataWithContentsOfURL:exportURL];
+        assert([exported isEqualToData:[exportText dataUsingEncoding:NSUTF8StringEncoding]]);
+        assert([exportURL.pathExtension isEqualToString:@"txt"]);
+
+        NSMutableString *longDocument=[NSMutableString string];
+        for(NSUInteger i=0;i<200;i++)[longDocument appendString:@"Ein langer Text\n"];
+        NSData *bytes=[longDocument dataUsingEncoding:NSUTF8StringEncoding];
+        photosuite_audio_transcript_publish(newTranscriptRequest,bytes.bytes,bytes.length,"");
+        [PSTranscript.text.layoutManager ensureLayoutForTextContainer:PSTranscript.text.textContainer];
+        assert(PSTranscript.text.frame.size.height>PSTranscript.text.enclosingScrollView.contentSize.height);
+        photosuite_audio_transcript_close();
+        assert(!photosuite_audio_transcript_active(newTranscriptRequest));
+
         assert(compact.transport.player.currentItem==retained&&compact.transport.wantsPlay);
         assert(photosuite_audio_control(embedded,5,1)==0);
         assert(compact.category==1&&!compact.transport.wantsPlay&&compact.timeline.clips.count==2);
