@@ -7,7 +7,7 @@ mod date_correction;
 mod diary;
 mod filter_breadcrumbs;
 mod gallery;
-mod icons;
+pub(crate) mod icons;
 mod inline_recording;
 mod library;
 mod menu;

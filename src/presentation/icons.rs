@@ -1,7 +1,7 @@
 use crate::theme;
 use eframe::egui;
 #[derive(Clone, Copy)]
-pub(super) enum Icon {
+pub(crate) enum Icon {
     Previous,
     Next,
     Reveal,
@@ -15,7 +15,7 @@ pub(super) enum Icon {
     Microphone,
     Save,
 }
-pub(super) fn button(ui: &mut egui::Ui, icon: Icon, enabled: bool, help: &str) -> egui::Response {
+pub(crate) fn button(ui: &mut egui::Ui, icon: Icon, enabled: bool, help: &str) -> egui::Response {
     let response = theme::transport_button(
         ui,
         enabled,

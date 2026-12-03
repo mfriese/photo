@@ -29,54 +29,65 @@ impl ImportPanel {
         let top = ui.cursor().min;
         let width = ui.available_width();
         let gap = ui.spacing().item_spacing.x;
+        let card_height = 188.;
         ui.spacing_mut().item_spacing.x = 12.;
         ui.columns(2, |columns| {
             crate::theme::content_group(&mut columns[0], |ui| {
-                ui.set_min_height(132.);
+                let top = ui.cursor().top();
+                ui.set_min_height(card_height);
                 crate::theme::section_heading(ui, "Quelle");
-                ui.add_space(4.);
-                if ui
-                    .add_sized(
-                        [ui.available_width().min(160.), 24.],
-                        egui::Button::new("Quellordner wählen …")
-                            .wrap_mode(egui::TextWrapMode::Truncate),
-                    )
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.source = Some(path);
-                }
+                ui.small("Aus diesem Ordner werden alle bekannten Formate in die Bibliothek kopiert. Bilder, Audio und Video werden unterstützt.");
+                ui.add_space(8.);
                 let text = self
                     .source
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "Keine Quelle gewählt".into());
-                ui.add(egui::Label::new(&text).truncate())
+                ui.add(egui::TextEdit::singleline(&mut text.as_str()).desired_width(f32::INFINITY))
                     .on_hover_text(text);
-                ui.small("Quelldateien bleiben unverändert.");
+
+                ui.add_space(
+                    (top + card_height - ui.cursor().top() - crate::theme::TRANSPORT_EDGE
+                        - ui.spacing().item_spacing.y)
+                        .max(0.),
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), crate::theme::TRANSPORT_EDGE),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                    use crate::presentation::icons::{self, Icon};
+                    let enabled = ui.is_enabled();
+                    if icons::button(ui, Icon::Reveal, enabled, "Quellordner wählen …")
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.source = Some(path);
+                    }
+                });
             });
             crate::theme::content_group(&mut columns[1], |ui| {
-                ui.set_min_height(132.);
+                ui.set_min_height(card_height);
                 crate::theme::section_heading(ui, "Ziel");
-                ui.add_space(4.);
+                ui.small("Ziel ist die aktuell gewählte Bibliothek. Fotos können nach Jahr/Monat sortiert oder bei Digitalisierungen aus anderen Jahren im gesonderten Ordner „scans“ des ermittelten Jahres abgelegt werden.");
+                ui.add_space(12.);
                 let text = self
                     .target
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "Keine Bibliothek geöffnet".into());
-                ui.add(egui::Label::new(&text).truncate())
+                ui.add(egui::TextEdit::singleline(&mut text.as_str()).desired_width(f32::INFINITY))
                     .on_hover_text(text);
+                ui.add_space(12.);
                 ui.radio_value(
                     &mut self.photo_layout,
                     import::PhotoImportLayout::YearMonth,
-                    "Jahr/Monat",
+                    "[Jahr]/[Monat]",
                 );
                 ui.radio_value(
                     &mut self.photo_layout,
                     import::PhotoImportLayout::Scans,
-                    "Jahr/scans",
+                    "[Jahr]/scans",
                 );
-                ui.small("Videos: Jahr/Monat. Audio: Jahr/audio/diary.");
             });
         });
         ui.spacing_mut().item_spacing.x = gap;
@@ -607,6 +618,17 @@ mod layout_tests {
                 })
                 .collect();
             assert_eq!(cards.len(), 2);
+            assert!(
+                cards[0].height() < 300.,
+                "source card fills the window: {:?}",
+                cards[0]
+            );
+            if width == 800. {
+                assert!(
+                    (cards[0].height() - cards[1].height()).abs() < 1.,
+                    "card heights: {cards:?}"
+                );
+            }
             assert!((cards[0].width() - cards[1].width()).abs() < 0.1);
             assert!(cards[0].right() < region.center().x && cards[1].left() > region.center().x);
             assert!(!output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::LineSegment{points,..} if (points[0].x-region.center().x).abs()<0.1 && points[0].x==points[1].x)));
