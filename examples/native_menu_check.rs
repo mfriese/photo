@@ -49,7 +49,13 @@ fn main() {
         checked: None,
         shortcut: None,
     };
-    menu.sync(&[square.clone(), open, duplicates.clone()])
+    let app_import = Entry {
+        action: Action::AppImport,
+        enabled: true,
+        checked: None,
+        shortcut: None,
+    };
+    menu.sync(&[square.clone(), open, duplicates.clone(), app_import])
         .expect("sync initial entries");
 
     let native = app.mainMenu().expect("AppKit main menu");
@@ -67,6 +73,12 @@ fn main() {
         "o"
     );
     assert!(!file.itemAtIndex(0).unwrap().isEnabled());
+    let app_import_index = (0..file.numberOfItems())
+        .find(|&index| file.itemAtIndex(index).unwrap().title().to_string() == "App Import...")
+        .expect("App Import File menu action");
+    assert!(file.itemAtIndex(app_import_index).unwrap().isEnabled());
+    file.performActionForItemAtIndex(app_import_index);
+    assert_eq!(menu.drain(), vec![Action::AppImport]);
     let duplicate_index = (0..file.numberOfItems())
         .find(|&index| file.itemAtIndex(index).unwrap().title().to_string() == "Find Duplicates…")
         .expect("separate File menu action");

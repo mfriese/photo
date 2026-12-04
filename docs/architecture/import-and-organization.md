@@ -10,6 +10,14 @@ Der Importablauf erstellt zunächst einen Plan beziehungsweise Prüflauf und ver
 
 Quellbereiche: `crates/application/src/import.rs`, `import_session.rs`, `import_cleanup.rs`; Adapter/UI: `src/import_fs.rs`, `src/import_ui.rs`, `src/import_cleanup_fs.rs`.
 
+## App Import
+
+File → App Import startet eine temporäre lokale Verbindungssitzung für die geöffnete Bibliothek. Application verwaltet Start, Status, letzte erfolgreiche Anfrage und kooperativen Shutdown über den ConnectionService-Port. Der macOS-Adapter erkennt die aktive WLAN-Schnittstelle mit lokaler IPv4, bindet einen automatisch vergebenen Port an deren Adresse und Schnittstelle und akzeptiert ausschließlich Peers desselben IPv4-Subnetzes. Axum und Tokio laufen in einem dedizierten Worker; bei Netzwechsel, Fensterende, Bibliothekswechsel oder Programmende wird der Dienst beendet und der Worker abgeholt. Die Desktop-UI generiert die QR-Matrix aus der URL mit `qrcode`; die URL funktioniert direkt im Smartphone-Browser.
+
+Aktueller Vertrag: `GET /api/v1/ping` antwortet mit HTTP 200 und dem Klartext `pong`. Alle Sitzungsdaten bleiben im Arbeitsspeicher; der Endpunkt hat keinen Medien-, Datei- oder Bibliothekszugriff. Es gibt keine Portfreigabe am Router, keine Datenannahme und keine Kopplung in dieser Ausbaustufe. Die IP- und Subnetzprüfung begrenzt den Dienst auf das lokale WLAN-Segment; geroutete/NAT-Anfragen, die als lokale Peers erscheinen, können ohne authentifizierte Kopplung nicht eindeutig unterschieden werden. Geräteisolation im WLAN oder die macOS-Netzwerkfreigabe kann die Verbindung verhindern.
+
+Quellbereiche: `crates/application/src/app_import.rs`, `src/app_import_server.rs`, `src/app_import_ui.rs`, `native/app_import.m`.
+
 ## Tags und Organisation
 
 Tags verbinden einen fachlichen Namen mit relativen Medienpfaden. Die Domain validiert Namen und Dateireferenzen und bietet Filterauswahl. Application-Sitzungen koordinieren Katalog, Laden, Aktualisieren und Schreiben. Einzel-YAMLs sind die maßgebliche Quelle; SQLite kann für schnelle Abfragen als Projektion dienen.

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use photosuite_domain as domain;
+pub mod app_import;
 pub mod application;
 pub mod duplicate_review;
 pub mod duplicates;

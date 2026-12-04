@@ -22,6 +22,7 @@ impl Suite {
             || self.duplicate_dialog.visible
             || self.duplicate_dialog.running()
             || self.import_panel.visible
+            || self.app_import.visible
             || self.tag_view.open
             || self.bindings.visible
             || self.search_open
@@ -52,6 +53,12 @@ impl Suite {
                 enabled: self.root.is_some() && !blocked,
                 checked: None,
                 shortcut: shortcut("I", true),
+            },
+            Entry {
+                action: Action::AppImport,
+                enabled: self.root.is_some() && !blocked && cfg!(target_os = "macos"),
+                checked: None,
+                shortcut: None,
             },
             Entry {
                 action: Action::FindDuplicates,
@@ -245,6 +252,11 @@ impl Suite {
                 }
             }
             Action::Import => self.import_panel.open(self.root.clone()),
+            Action::AppImport => {
+                if let Some(root) = self.root.clone() {
+                    self.app_import.open(root);
+                }
+            }
             Action::FindDuplicates => self.duplicate_dialog.open(self.root.clone()),
             Action::AudioWindow => {
                 if let Err(error) = self

@@ -410,7 +410,18 @@ impl super::Suite {
                 false,
             ))
         } else {
-            std::borrow::Cow::Borrowed(visible)
+            let valid = |index: usize| self.items.get(index).is_some_and(|media| !media.is_audio());
+            if visible.iter().copied().all(valid) {
+                std::borrow::Cow::Borrowed(visible)
+            } else {
+                std::borrow::Cow::Owned(
+                    visible
+                        .iter()
+                        .copied()
+                        .filter(|&index| valid(index))
+                        .collect(),
+                )
+            }
         }
     }
 }

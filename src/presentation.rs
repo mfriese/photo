@@ -81,6 +81,7 @@ pub struct Suite {
     preferences_error: String,
     options_open: bool,
     import_panel: crate::import_ui::ImportPanel,
+    app_import: crate::app_import_ui::AppImportDialog,
     duplicate_dialog: crate::duplicates_ui::DuplicateDialog,
     bindings: crate::command_bindings::CommandBindings,
     write_exif: bool,
@@ -165,6 +166,7 @@ impl Suite {
             }
         }
         if switched {
+            self.app_import.close();
             self.location_open = false;
         }
         self.maintenance_rotation.reset();
@@ -276,6 +278,7 @@ impl Suite {
                     && !self.duplicate_dialog.visible
                     && !self.duplicate_dialog.running()
                     && !self.import_panel.visible
+                    && !self.app_import.visible
                     && !self.comments.is_open()
                     && !self.tag_view.open
                     && self.gallery.pending.is_none()
@@ -483,6 +486,7 @@ impl Suite {
 }
 impl eframe::App for Suite {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.app_import.close();
         self.processing_repeats.clear();
         self.maintenance_rotation.shutdown();
         self.transcripts.close();
@@ -848,6 +852,7 @@ impl eframe::App for Suite {
         if let Some(path) = self.duplicate_dialog.show(ctx, &self.services) {
             self.refresh_changed_library(path);
         }
+        self.app_import.show(ctx);
         self.shortcut_overlay(ctx);
         let frame_ms = frame_started.elapsed().as_millis();
         if frame_ms >= 500
@@ -985,6 +990,7 @@ pub fn create(
         preferences_error: String::new(),
         options_open: false,
         import_panel: Default::default(),
+        app_import: Default::default(),
         duplicate_dialog: Default::default(),
         bindings: Default::default(),
         write_exif: preferences.write_exif,

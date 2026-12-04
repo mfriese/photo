@@ -85,6 +85,7 @@ impl MudaMenu {
         file.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
         add(&file, &mut items, Action::Import, "Import…", false)?;
+        add(&file, &mut items, Action::AppImport, "App Import...", false)?;
         add(
             &file,
             &mut items,

@@ -283,6 +283,7 @@ pub(super) fn test_suite() -> Suite {
             orientation_writer: adapters,
         },
         import_panel: Default::default(),
+        app_import: Default::default(),
         duplicate_dialog: Default::default(),
         bindings: Default::default(),
         write_exif: true,

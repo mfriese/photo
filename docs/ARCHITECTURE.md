@@ -37,7 +37,7 @@ Details: [Bibliothek und Medien](architecture/library-and-media.md).
 
 ## Import und Organisation
 
-Import, Tags, Duplikatprüfung, Datumsänderung und Entfernen sind getrennte, explizite Abläufe. Originaldateien bleiben bei Anzeige und Scan unverändert.
+Import, App Import, Tags, Duplikatprüfung, Datumsänderung und Entfernen sind getrennte, explizite Abläufe. App Import betreibt einen auf die WLAN-Sitzung begrenzten HTTP-Verbindungstest. Originaldateien bleiben bei Anzeige und Scan unverändert.
 
 Details: [Import, Bearbeitung und Organisation](architecture/import-and-organization.md); verbindliche Dateioperationen: [Anleitung](instructions/MEDIA_OPERATIONS.md).
 

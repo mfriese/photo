@@ -110,6 +110,30 @@ mod preview_tests {
         }
     }
     #[test]
+    fn every_supported_raster_format_can_be_decoded_and_previewed() {
+        use crate::ports::ImageDecoder;
+        let directory = tempfile::tempdir().unwrap();
+        let decoder = RasterDecoder {
+            priority: Default::default(),
+            videos: std::sync::Arc::new(NoVideo),
+        };
+        let pixels = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            12,
+            8,
+            image::Rgb([40, 80, 120]),
+        ));
+        for extension in ["jpg", "png", "webp", "tiff", "gif", "bmp"] {
+            let path = directory.path().join(format!("photo.{extension}"));
+            pixels.save(&path).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            let full = decoder.decode(&path, 0).unwrap();
+            assert_eq!((full.width(), full.height()), (12, 8), "{extension}");
+            let preview = decoder.decode_preview(&path, 1, 6).unwrap();
+            assert_eq!((preview.width(), preview.height()), (4, 6), "{extension}");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+    #[test]
     fn preview_sizes_preserve_orientation_and_source_bytes() {
         use crate::ports::ImageDecoder;
         let directory = tempfile::tempdir().unwrap();

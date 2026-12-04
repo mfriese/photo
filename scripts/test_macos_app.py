@@ -1,5 +1,6 @@
 """Installer safety tests; only temporary app directories are modified."""
 import plistlib
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -105,7 +106,8 @@ class InstallerTests(unittest.TestCase):
             for size in [16, 32, 128, 256, 512]:
                 for scale in [1, 2]:
                     suffix = "@2x" if scale == 2 else ""
-                    self.assertTrue((extracted / f"icon_{size}x{size}{suffix}.png").is_file())
+                    png = (extracted / f"icon_{size}x{size}{suffix}.png").read_bytes()
+                    self.assertEqual(struct.unpack(">II", png[16:24]), (size * scale, size * scale))
         self.assertEqual(source.read_bytes(), before)
 
     def test_install_copies_entire_package(self):

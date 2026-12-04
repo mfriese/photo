@@ -16,6 +16,7 @@ fn main() {
     std::fs::write(out.join("theme_palette.h"), header).unwrap();
     for source in [
         "native/app_icon.m",
+        "native/app_import.m",
         "native/transcription_audio.m",
         "native/transcription.h",
         "native/whisper_models.m",
@@ -47,7 +48,7 @@ fn main() {
         _ => panic!("unsupported macOS architecture"),
     };
     let info = out.join("recording-info.plist");
-    std::fs::write(&info,r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>de.photosuite.PhotoSuite</string><key>CFBundleName</key><string>PhotoSuite</string><key>NSMicrophoneUsageDescription</key><string>PhotoSuite nimmt auf deinen Wunsch Audiokommentare zu Fotos auf.</string></dict></plist>"#).unwrap();
+    std::fs::write(&info,r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>de.photosuite.PhotoSuite</string><key>CFBundleName</key><string>PhotoSuite</string><key>NSMicrophoneUsageDescription</key><string>PhotoSuite nimmt auf deinen Wunsch Audiokommentare zu Fotos auf.</string><key>NSLocalNetworkUsageDescription</key><string>PhotoSuite empfängt Verbindungsanfragen für den App Import im lokalen WLAN.</string></dict></plist>"#).unwrap();
     println!(
         "cargo:rustc-link-arg-bin=photosuite=-Wl,-sectcreate,__TEXT,__info_plist,{}",
         info.display()
@@ -55,6 +56,7 @@ fn main() {
     let mut objects = Vec::new();
     for source in [
         "app_icon",
+        "app_import",
         "transcription_audio",
         "whisper_models",
         "video",
@@ -114,6 +116,7 @@ fn main() {
         "Foundation",
         "CoreMedia",
         "CoreGraphics",
+        "SystemConfiguration",
         "ImageIO",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");

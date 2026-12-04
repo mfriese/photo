@@ -1,5 +1,8 @@
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
+// Worker thread: active Wi-Fi interface IPv4 and mask in host byte order.
+int photosuite_wifi_ipv4(uint32_t *address, uint32_t *mask, uint32_t *index);
 // Encoded PNG buffer ownership is transferred to the caller; release with photosuite_free.
 int photosuite_video_frame(const char *path, double seconds, double *actualSeconds, unsigned char **bytes, size_t *length, char *error, size_t errorCapacity);
 void photosuite_free(void *bytes);

@@ -8,6 +8,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import uuid
@@ -25,15 +26,27 @@ def build_icon(resources):
     source = ROOT / "assets/app-icon/photosuite.png"
     if not source.is_file():
         raise RuntimeError("App-Icon fehlt: assets/app-icon/photosuite.png")
+    # Modern ICNS representations contain complete PNG payloads. Build the
+    # container directly so packaging does not depend on iconutil's encoder.
+    representations = {
+        16: (b"icp4", b"ic11"),
+        32: (b"icp5", b"ic12"),
+        128: (b"ic07", b"ic13"),
+        256: (b"ic08", b"ic14"),
+        512: (b"ic09", b"ic10"),
+    }
+    chunks = []
     with tempfile.TemporaryDirectory(prefix="photosuite-icon-") as temp:
-        iconset = Path(temp) / "PhotoSuite.iconset"
-        iconset.mkdir()
-        for size in [16, 32, 128, 256, 512]:
-            for scale in [1, 2]:
-                suffix = "@2x" if scale == 2 else ""
-                destination = iconset / f"icon_{size}x{size}{suffix}.png"
+        for size, types in representations.items():
+            for scale, icon_type in enumerate(types, 1):
+                destination = Path(temp) / f"{size}-{scale}.png"
                 run(["/usr/bin/sips", "--resampleHeightWidth", size * scale, size * scale, source, "--out", destination], stdout=subprocess.DEVNULL)
-        run(["/usr/bin/iconutil", "--convert", "icns", "--output", resources / "PhotoSuite.icns", iconset])
+                png = destination.read_bytes()
+                if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack(">II", png[16:24]) != (size * scale, size * scale):
+                    raise RuntimeError(f"Ungültige Icon-Auflösung: {size} × {scale}")
+                chunks.append(icon_type + struct.pack(">I", len(png) + 8) + png)
+    body = b"".join(chunks)
+    (resources / "PhotoSuite.icns").write_bytes(b"icns" + struct.pack(">I", len(body) + 8) + body)
 
 
 def exif_distribution():
@@ -161,6 +174,7 @@ def build():
             "CFBundleDevelopmentRegion": "de",
             "NSHighResolutionCapable": True,
             "NSPrincipalClass": "NSApplication",
+            "NSLocalNetworkUsageDescription": "PhotoSuite empfängt Verbindungsanfragen für den App Import im lokalen WLAN.",
             "NSMicrophoneUsageDescription": "PhotoSuite nimmt auf deinen Wunsch Audiokommentare zu Fotos auf.",
         }
         with (contents / "Info.plist").open("wb") as file:
