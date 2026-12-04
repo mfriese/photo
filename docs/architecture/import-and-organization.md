@@ -6,7 +6,7 @@ Dieser Bereich bringt neue Medien kontrolliert in eine Bibliothek und verwaltet 
 
 ## Import
 
-Der Importablauf erstellt zunächst einen Plan beziehungsweise Prüflauf und verarbeitet danach Dateien einzeln. Die Application entscheidet Namens- und Kollisionsregeln, Zielstruktur, Tagzuweisungen und Berichte. Ein `ImportAdapter` übernimmt technische Prüfungen, Zeitermittlung, Bytevergleich und verifizierte Kopie. Das Importieren löscht die Quelle nicht. Tagindexfehler werden als Teilergebnis sichtbar, während die maßgeblichen Medien-YAMLs erhalten bleiben.
+Der Importablauf erstellt zunächst einen Plan beziehungsweise Prüflauf und verarbeitet danach Dateien einzeln. Die Application entscheidet Namens- und Kollisionsregeln, Zielstruktur, Tagzuweisungen und Berichte. Ein `ImportAdapter` übernimmt technische Prüfungen, Zeitermittlung, Bytevergleich und verifizierte Kopie. Die Oberfläche zeigt Testlauf und Import in einer separaten Ergebnistabelle. Bei aktivierter Quellenbereinigung übergibt die Importsitzung nach dem Lauf ausschließlich erfolgreich kopierte Dateien ohne Tagfehler an die separate geprüfte und bestätigte Papierkorbaktion. Tagindexfehler werden als Teilergebnis sichtbar, während die maßgeblichen Medien-YAMLs erhalten bleiben.
 
 Quellbereiche: `crates/application/src/import.rs`, `import_session.rs`, `import_cleanup.rs`; Adapter/UI: `src/import_fs.rs`, `src/import_ui.rs`, `src/import_cleanup_fs.rs`.
 

@@ -117,6 +117,28 @@ impl ImportSession {
             reports,
         })
     }
+    pub fn target(&self) -> Option<&std::path::Path> {
+        self.target.as_deref()
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.preview
+    }
+
+    /// Opt-in cleanup after an import only considers successfully copied files.
+    pub fn copied_cleanup_request(
+        &self,
+    ) -> Result<Option<crate::import_cleanup::CleanupRequest>, String> {
+        if !self.can_cleanup() {
+            return Ok(None);
+        }
+        let mut request = self.cleanup_request()?;
+        request
+            .reports
+            .retain(|report| report.decision == FileDecision::Copied && report.tag_error.is_none());
+        Ok((!request.reports.is_empty()).then_some(request))
+    }
+
     pub fn cancel(&self) {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
@@ -277,6 +299,51 @@ mod tests {
             })
         )));
     }
+    #[test]
+    fn opt_in_cleanup_only_includes_successfully_copied_files() {
+        let mut session = ImportSession {
+            source: Some("source".into()),
+            target: Some("library".into()),
+            ..Default::default()
+        };
+        for (index, (decision, tag_error)) in [
+            (FileDecision::Copied, None),
+            (FileDecision::SkippedIdentical, None),
+            (FileDecision::SkippedVideoName, None),
+            (FileDecision::Failed("copy failed".into()), None),
+            (FileDecision::Cancelled, None),
+            (FileDecision::Copied, Some("tag failed".into())),
+            (FileDecision::Planned, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            session.log.push(Event {
+                file: index + 1,
+                total: 7,
+                message: String::new(),
+                outcome: None,
+                file_report: Some(FileReport {
+                    source: format!("source/{index}.jpg").into(),
+                    target: Some(format!("library/{index}.jpg").into()),
+                    captured: None,
+                    decision,
+                    tags: vec![],
+                    tag_error,
+                    collision_renamed: false,
+                }),
+            });
+        }
+        let request = session.copied_cleanup_request().unwrap().unwrap();
+        assert_eq!(request.reports.len(), 1);
+        assert_eq!(request.reports[0].source, PathBuf::from("source/0.jpg"));
+        session.preview = true;
+        assert!(session.copied_cleanup_request().unwrap().is_none());
+        session.preview = false;
+        session.log.remove(0);
+        assert!(session.copied_cleanup_request().unwrap().is_none());
+    }
+
     #[test]
     fn preview_never_acknowledges_a_write_and_cancellation_is_not_a_file_error() {
         let adapter = Arc::new(Adapter {

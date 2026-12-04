@@ -23,8 +23,14 @@ impl SourceCleanupDialog {
         }
         let was_visible = self.visible;
         let mut close = false;
+        if self.visible
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && !self.session.running()
+        {
+            self.visible = false;
+        }
         crate::theme::dialog("Importquellen in den Papierkorb")
-            .open(&mut self.visible).default_size([820.,560.]).vscroll(true)
+            .open(&mut self.visible).collapsible(false).default_size([820.,560.]).vscroll(true)
             .max_width((ctx.content_rect().width()-32.).max(280.))
             .max_height((ctx.content_rect().height()-32.).max(280.))
             .show(ctx,|ui|{
