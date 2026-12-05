@@ -152,7 +152,17 @@ impl ImportAdapter for FileImportAdapter {
         Ok(())
     }
     fn discover(&self, source: &Path) -> Result<Vec<Media>, String> {
-        let (items, errors) = self.repository.scan(source);
+        self.discover_cancellable(source, &AtomicBool::new(false))
+    }
+    fn discover_cancellable(
+        &self,
+        source: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Media>, String> {
+        let (items, errors) = self.repository.scan_cancellable(source, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Import abgebrochen".into());
+        }
         if errors > 0 {
             return Err(format!(
                 "Scan unvollständig: {errors} nicht lesbare Einträge"

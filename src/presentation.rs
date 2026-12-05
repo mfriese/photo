@@ -853,6 +853,11 @@ impl eframe::App for Suite {
             self.refresh_changed_library(path);
         }
         self.app_import.show(ctx);
+        if self.app_import.take_changed()
+            && let Some(root) = self.root.clone()
+        {
+            self.refresh_changed_library(root);
+        }
         self.shortcut_overlay(ctx);
         let frame_ms = frame_started.elapsed().as_millis();
         if frame_ms >= 500

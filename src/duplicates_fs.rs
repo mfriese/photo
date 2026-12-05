@@ -136,6 +136,38 @@ impl DuplicateImages for PixelDuplicates {
     fn compare(&self, a: &Path, b: &Path) -> Result<Comparison, String> {
         compare_bytes(&read_regular(a)?, &read_regular(b)?)
     }
+    fn similar_for_app_import(&self, a: &Path, b: &Path) -> Result<bool, String> {
+        let a = decode(&read_regular(a)?)?;
+        let b = decode(&read_regular(b)?)?;
+        let left = u64::from(a.width) * u64::from(b.height);
+        let right = u64::from(b.width) * u64::from(a.height);
+        if left.abs_diff(right) > left.max(right) / 100
+            || a.profile != b.profile
+            || a.color != b.color
+            || a.png_color != b.png_color
+            || a.exif_color != b.exif_color
+        {
+            return Ok(false);
+        }
+        fn preview(pixels: Pixels) -> Result<[[u8; 4]; 72], String> {
+            let data = image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(
+                pixels.width,
+                pixels.height,
+                pixels.data,
+            )
+            .ok_or("Ungültige Bilddaten")?;
+            let small = image::imageops::resize(&data, 9, 8, image::imageops::FilterType::Triangle);
+            let mut result = [[0; 4]; 72];
+            for (target, pixel) in result.iter_mut().zip(small.pixels()) {
+                *target = pixel.0.map(|value| (value / 257) as u8);
+            }
+            Ok(result)
+        }
+        Ok(photosuite_domain::app_import::near_photo(
+            &preview(a)?,
+            &preview(b)?,
+        ))
+    }
     fn trash_identical(
         &self,
         library: &Path,

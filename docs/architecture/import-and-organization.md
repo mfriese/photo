@@ -12,11 +12,11 @@ Quellbereiche: `crates/application/src/import.rs`, `import_session.rs`, `import_
 
 ## App Import
 
-File → App Import startet eine temporäre lokale Verbindungssitzung für die geöffnete Bibliothek. Application verwaltet Start, Status, letzte erfolgreiche Anfrage und kooperativen Shutdown über den ConnectionService-Port. Der macOS-Adapter erkennt die aktive WLAN-Schnittstelle mit lokaler IPv4, bindet einen automatisch vergebenen Port an deren Adresse und Schnittstelle und akzeptiert ausschließlich Peers desselben IPv4-Subnetzes. Axum und Tokio laufen in einem dedizierten Worker; bei Netzwechsel, Fensterende, Bibliothekswechsel oder Programmende wird der Dienst beendet und der Worker abgeholt. Die Desktop-UI generiert die QR-Matrix aus der URL mit `qrcode`; die URL funktioniert direkt im Smartphone-Browser.
+File → App Import startet eine temporäre lokale HTTPS-Verbindungssitzung für die geöffnete Bibliothek. Application verwaltet Start, Status, letzte authentifizierte Anfrage und kooperativen Shutdown. Der macOS-Adapter bindet einen automatisch vergebenen Port an die WLAN-IPv4 und die Schnittstelle, akzeptiert nur Peers desselben Subnetzes und generiert ein sitzungsbezogenes Zertifikat samt zufälligem Token. QR-Code enthält die Kopplungsparameter, nicht eine Browser-URL. Bei Netzwechsel, Fensterende, Bibliothekswechsel oder Programmende wird die Sitzung beendet.
 
-Aktueller Vertrag: `GET /api/v1/ping` antwortet mit HTTP 200 und dem Klartext `pong`. Alle Sitzungsdaten bleiben im Arbeitsspeicher; der Endpunkt hat keinen Medien-, Datei- oder Bibliothekszugriff. Es gibt keine Portfreigabe am Router, keine Datenannahme und keine Kopplung in dieser Ausbaustufe. Die IP- und Subnetzprüfung begrenzt den Dienst auf das lokale WLAN-Segment; geroutete/NAT-Anfragen, die als lokale Peers erscheinen, können ohne authentifizierte Kopplung nicht eindeutig unterschieden werden. Geräteisolation im WLAN oder die macOS-Netzwerkfreigabe kann die Verbindung verhindern.
+Der gemeinsame [App-Importvertrag v1](app-import-protocol.md) beschreibt die REST-Endpunkte, Multipart-Übertragung, SHA-256-Prüfung, UUID-Konflikte und dauerhafte YAML-Belege. Die Application verwendet vorhandene Import- und Kommentarpublikationsports. Die Android-App wird separat an diesen Vertrag angepasst. Der End-to-End-Gerätetest steht aus.
 
-Quellbereiche: `crates/application/src/app_import.rs`, `src/app_import_server.rs`, `src/app_import_ui.rs`, `native/app_import.m`.
+Quellbereiche: `crates/application/src/app_import.rs`, `src/app_import_server.rs`, `src/app_import_ui.rs`, `src/app_import_upload.rs`, `src/app_import_receipts.rs`, `native/app_import.m`.
 
 ## Tags und Organisation
 

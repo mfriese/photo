@@ -22,8 +22,10 @@ pub(super) struct AudioHeader {
 struct Actions {
     start: bool,
     window: bool,
+    transcripts: bool,
     control: Option<AudioControl>,
 }
+#[cfg(test)]
 fn controls(
     ui: &mut egui::Ui,
     timeline: Option<&DiaryTimeline>,
@@ -43,6 +45,7 @@ fn controls(
             preparing,
             can_start,
             can_window: state.active || can_start,
+            transcript_fallback: cfg!(target_os = "macos"),
             size: egui::vec2(theme::TRANSPORT_EDGE, theme::TRANSPORT_EDGE),
         },
     )
@@ -51,6 +54,7 @@ struct ControlStyle {
     preparing: bool,
     can_start: bool,
     can_window: bool,
+    transcript_fallback: bool,
     size: egui::Vec2,
 }
 fn controls_sized(
@@ -65,6 +69,7 @@ fn controls_sized(
         preparing,
         can_start,
         can_window,
+        transcript_fallback,
         size: button_size,
     } = style;
     let mut actions = Actions::default();
@@ -98,7 +103,13 @@ fn controls_sized(
                     actions.start = true;
                 }
             }
-            let bar_width = (width - button_size.x * 2. - 12.).max(1.);
+            let show_transcripts = transcript_fallback && (preparing || !can_window);
+            let extra = if show_transcripts {
+                button_size.x + 6.
+            } else {
+                0.
+            };
+            let bar_width = (width - button_size.x * 2. - 12. - extra).max(1.);
             let (rect, response) = ui.allocate_exact_size(
                 egui::vec2(bar_width, button_size.y),
                 egui::Sense::click_and_drag(),
@@ -295,6 +306,33 @@ fn controls_sized(
             actions.window = open
                 .on_hover_text("Player für diese Auswahl öffnen")
                 .clicked();
+            if show_transcripts {
+                let button = theme::transport_button(ui, true, button_size, "");
+                let document =
+                    egui::Rect::from_center_size(button.rect.center(), egui::vec2(12., 16.));
+                let stroke = egui::Stroke::new(1.5_f32, theme::transport_symbol(true, false));
+                ui.painter()
+                    .rect_stroke(document, 1., stroke, egui::StrokeKind::Inside);
+                for y in [-3., 0., 3.] {
+                    ui.painter().line_segment(
+                        [
+                            document.center() + egui::vec2(-3., y),
+                            document.center() + egui::vec2(3., y),
+                        ],
+                        stroke,
+                    );
+                }
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        "Transkripte für diese Auswahl öffnen",
+                    )
+                });
+                actions.transcripts = button
+                    .on_hover_text("Transkripte für diese Auswahl öffnen")
+                    .clicked();
+            }
         },
     );
     actions
@@ -476,14 +514,20 @@ impl super::Suite {
         if !matches {
             self.audio_header.drag = None;
         }
-        let actions = controls(
+        let can_start = self.audio_header.draft.selected().is_some() && !preparing;
+        let actions = controls_sized(
             ui,
             timeline,
             &state,
             progress,
-            preparing,
-            self.audio_header.draft.selected().is_some() && !preparing,
             &mut self.audio_header.drag,
+            ControlStyle {
+                preparing,
+                can_start,
+                can_window: state.active || can_start,
+                transcript_fallback: visible.is_some() && cfg!(target_os = "macos"),
+                size: egui::vec2(theme::TRANSPORT_EDGE, theme::TRANSPORT_EDGE),
+            },
         );
         if let Some(command) = actions.control {
             if let Err(error) = self.services.audio_player.control(command) {
@@ -504,6 +548,13 @@ impl super::Suite {
             } else {
                 self.open_audio_for_view();
             }
+        }
+        if actions.transcripts
+            && let Err(error) = self
+                .transcripts
+                .open_gallery(self.audio_header.draft.timeline(), group)
+        {
+            self.status = error;
         }
         if state.active || self.diary.is_loading() || self.audio_preparation.is_loading() {
             ui.ctx()
@@ -619,6 +670,7 @@ impl super::Suite {
                         preparing: preparing || recording,
                         can_start: self.viewer_audio.draft.selected().is_some() && !preparing,
                         can_window: self.viewer_audio.year_draft.selected().is_some(),
+                        transcript_fallback: false,
                         size: egui::vec2(theme::TRANSPORT_EDGE, theme::TRANSPORT_EDGE),
                     },
                 )
@@ -1010,7 +1062,14 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert!(icon.center().x > 350.);
+            assert!(
+                icon.center().x
+                    > if available || !cfg!(target_os = "macos") {
+                        350.
+                    } else {
+                        310.
+                    }
+            );
             let point = icon.center();
             let mut opened = false;
             let _ = ctx.run(
@@ -1045,6 +1104,51 @@ mod tests {
                 },
             );
             assert_eq!(opened, available);
+            if cfg!(target_os = "macos") {
+                let document = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.rect.size() == egui::vec2(12., 16.) => {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                });
+                assert_eq!(document.is_some(), !available);
+                if let Some(document) = document {
+                    let point = document.center();
+                    let mut opened_transcripts = false;
+                    let _ = ctx.run(
+                        input(vec![
+                            egui::Event::PointerMoved(point),
+                            egui::Event::PointerButton {
+                                pos: point,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                            egui::Event::PointerButton {
+                                pos: point,
+                                button: egui::PointerButton::Primary,
+                                pressed: false,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]),
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                opened_transcripts = controls(
+                                    ui,
+                                    Some(&timeline),
+                                    &AudioTransportSnapshot::default(),
+                                    &VerificationProgress::default(),
+                                    false,
+                                    available,
+                                    &mut None,
+                                )
+                                .transcripts;
+                            });
+                        },
+                    );
+                    assert!(opened_transcripts);
+                }
+            }
         }
     }
 }

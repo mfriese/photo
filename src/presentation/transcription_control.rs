@@ -400,6 +400,7 @@ impl Suite {
         let foreground_busy = self.collection.is_loading()
             || self.date_corrections.busy()
             || self.import_panel.running()
+            || self.app_import.visible
             || self.gallery.job.running();
         let was_rotating = self.maintenance_rotation.busy();
         let mut maintenance = Maintenance {

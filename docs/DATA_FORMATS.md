@@ -6,6 +6,7 @@ Stand der ersten eingefrorenen Basis: 22. November 2026. Diese Zusage beginnt be
 
 | Format | Version | Maßgeblich | Referenzen |
 | --- | --- | --- | --- |
+| App-Importbeleg | 1 | Dauerhafte Transferidentität und Veröffentlichungsbeleg pro UUID | `tests/fixtures/formats/app-import/v1/` |
 | Medien-YAML | 3 | Tags, Kommentar-UUID/Audiopfad, Datumskorrektur, Transkript mit Segmenten und Quellenstand, Fehlermarker | `tests/fixtures/formats/media/v3/` |
 | Bibliothekseinstellungen | 1 | Einstellungen und Tastenkürzel | `tests/fixtures/formats/settings/v1/` |
 | Betriebszustand | 2 (Upgrade aus 1) | Transkriptionsmodus und letzter Lauf der Tageswartung | `tests/fixtures/formats/runtime/v1/`, `tests/fixtures/formats/runtime/v2/` |
@@ -53,3 +54,7 @@ SQLite-Schema 2 → 3 ergänzt `collection_inventory` und `collection_inventory_
 SQLite-Schema 3 → 4 ergänzt transaktional `media_association_stage`. Der Upgradepfad aus Schema 2 legt zusätzlich die Inventartabellen an. Beide Pfade erhalten bestehende Daten. Der [Schema-3-Stand](../tests/fixtures/formats/sqlite/v3/library.sql) dient als eingefrorene Upgrade-Fixture. Die Tabelle enthält ausschließlich abgeleitete Tags, Kommentarverweise, Datum und den Quellstempel. Nach vollständiger Veröffentlichung wird sie geleert. YAML-Versionen und eingefrorene Fixtures bleiben unverändert. Ältere App-Versionen können für SQLite einen Neuaufbau benötigen.
 
 Im bestehenden Geo-Cache kennzeichnet `dataset_sha256` mit leerer `place_id` eine abgeschlossene Suche ohne Treffer für diesen Ortskatalog. Ein leerer Datensatzstempel kennzeichnet eine offene Suche. Die SQLite-Schemaversion bleibt unverändert.
+
+## App-Importbelege v1
+
+Neue, unabhängige Transferbelege unter `yaml/app-import/<uuid>.yaml` verändern bestehende Medien-YAMLs und SQLite nicht. Fehlender Beleg bedeutet bisher keine Reservierung; unbekannte Versionen werden abgelehnt. Übergang reserviert → abgeschlossen erfolgt revisionsgeprüft; abgeschlossene Belege bleiben Importhistorie. Kopplung und Integrationsregeln: [App-Importvertrag](architecture/app-import-protocol.md).

@@ -19,6 +19,16 @@ pub enum CopyProgress {
 pub trait ImportAdapter: Send + Sync + 'static {
     fn validate(&self, source: &Path, target: &Path) -> Result<(), String>;
     fn discover(&self, source: &Path) -> Result<Vec<Media>, String>;
+    fn discover_cancellable(
+        &self,
+        source: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Media>, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Import abgebrochen".into());
+        }
+        self.discover(source)
+    }
     fn capture_time(&self, media: &Media) -> Result<CaptureTime, String>;
     fn verify_audio(&self, _media: &Media) -> Result<(), String> {
         Err("Audioformat konnte nicht bestätigt werden".into())

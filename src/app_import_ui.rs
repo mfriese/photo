@@ -1,4 +1,4 @@
-//! Presentation for the local connection test.
+//! Presentation for the local companion transfer.
 use eframe::egui;
 use photosuite_application::app_import::{Session, Status};
 use std::{path::PathBuf, sync::Arc};
@@ -8,14 +8,24 @@ pub struct AppImportDialog {
     pub visible: bool,
     session: Session,
     root: Option<PathBuf>,
+    service: Option<Arc<crate::app_import_upload::ImportService>>,
+    changed: bool,
     last_status: Option<Status>,
     qr: Option<Result<egui::TextureHandle, String>>,
 }
 
 impl AppImportDialog {
-    pub fn open(&mut self, root: PathBuf) {
+    pub fn open(
+        &mut self,
+        root: PathBuf,
+        services: &photosuite_application::application::Services,
+    ) {
         self.close();
         self.visible = true;
+        self.service = Some(Arc::new(crate::app_import_upload::ImportService::new(
+            root.clone(),
+            services,
+        )));
         self.root = Some(root);
         self.start();
     }
@@ -24,12 +34,25 @@ impl AppImportDialog {
         self.qr = None;
         self.last_status = None;
         self.log("app_import.start");
-        self.session
-            .start(Arc::new(crate::app_import_server::WlanServer));
+        if let Some(service) = &self.service {
+            self.session
+                .start(Arc::new(crate::app_import_server::WlanServer(
+                    service.clone(),
+                )));
+        }
     }
 
     pub fn close(&mut self) {
         self.session.shutdown();
+        if let Some(service) = self.service.take()
+            && let Ok(counts) = service.counts.lock()
+        {
+            self.changed |= counts.imported > 0 || counts.failed > 0;
+            self.log(&format!(
+                "app_import.summary imported={} already_imported={} failed={}",
+                counts.imported, counts.already_imported, counts.failed
+            ));
+        }
         if self.visible {
             self.log("app_import.stop");
         }
@@ -37,6 +60,10 @@ impl AppImportDialog {
         self.qr = None;
         self.root = None;
         self.last_status = None;
+    }
+
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     fn log(&self, event: &str) {
@@ -87,7 +114,7 @@ impl AppImportDialog {
             .max_width((ctx.content_rect().width() - 32.).max(260.))
             .show(ctx, |ui| {
                 crate::options_ui::spacing(ui);
-                ui.label("Verbinde dein Smartphone mit demselben WLAN. Scanne den QR-Code mit der Kamera und öffne die Adresse im Browser.");
+                ui.label("Verbinde dein Smartphone mit demselben WLAN. Scanne den QR-Code in der PhotoSuite-App.");
                 ui.add_space(10.);
                 match status {
                     Status::Starting => {
@@ -95,7 +122,10 @@ impl AppImportDialog {
                         ui.label("Verbindung wird vorbereitet …");
                     }
                     Status::Listening { address, last_peer } => {
-                        let url = format!("http://{address}{}", crate::app_import_server::PING_PATH);
+                        let url = self.service.as_ref().and_then(|service| service.pairing.lock().ok().and_then(|qr| qr.clone()));
+                        #[cfg(test)]
+                        let url = url.or_else(|| Some(format!("http://{address}/api/v1/ping")));
+                        let Some(url) = url else { ui.label("Kopplung wird vorbereitet …"); return; };
                         if self.qr.is_none() {
                             self.qr = Some(make_texture(ctx, &url));
                             if self.qr.as_ref().is_some_and(Result::is_err) {
@@ -112,17 +142,16 @@ impl AppImportDialog {
                             Err(error) => { ui.colored_label(crate::theme::IMPORT_ERROR, error); }
                         }
                         ui.add_space(8.);
-                        ui.add(egui::TextEdit::singleline(&mut url.as_str()).desired_width(f32::INFINITY))
-                            .on_hover_text(&url);
-                        if ui.button("Adresse kopieren").clicked() {
-                            ctx.copy_text(url);
+                        ui.label(format!("Lokaler Server: {address}"));
+                        if let Some(service) = &self.service && let Ok(counts) = service.counts.lock() {
+                            ui.label(format!("Importiert: {} · Bereits vorhanden: {} · Fehler: {}", counts.imported, counts.already_imported, counts.failed));
                         }
                         ui.add_space(8.);
                         if let Some(peer) = last_peer {
-                            ui.colored_label(crate::theme::IMPORT_SUCCESS, "Verbindung erfolgreich · pong");
+                            ui.colored_label(crate::theme::IMPORT_SUCCESS, "Verbindung erfolgreich");
                             ui.label(format!("Letztes Gerät: {peer}"));
                         } else {
-                            ui.label("Warte auf einen Verbindungstest …");
+                            ui.label("Warte auf die App …");
                         }
                     }
                     Status::Failed(error) => {

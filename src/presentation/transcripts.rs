@@ -13,6 +13,12 @@ use {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    fn photosuite_audio_transcript_open(
+        period: *const std::ffi::c_char,
+        paths: *const *const std::ffi::c_char,
+        dates: *const f64,
+        count: usize,
+    ) -> i32;
     fn photosuite_audio_transcript_take(
         context: *mut std::ffi::c_void,
         visit: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, f64),
@@ -73,6 +79,59 @@ impl Drop for Loading {
 }
 
 impl Window {
+    pub(super) fn open_gallery(
+        &mut self,
+        timeline: Option<&crate::domain::diary_timeline::DiaryTimeline>,
+        group: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let label = timeline
+                .map(crate::audio_labels::timeline_label)
+                .unwrap_or_else(|| {
+                    if group == "all" {
+                        "Alles".into()
+                    } else {
+                        group.into()
+                    }
+                });
+            let period = CString::new(label).map_err(|error| error.to_string())?;
+            let clips = timeline.map_or(&[][..], |timeline| timeline.clips());
+            let paths = clips
+                .iter()
+                .map(|clip| CString::new(clip.path().as_os_str().as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            let pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
+            let dates: Vec<_> = clips
+                .iter()
+                .map(|clip| {
+                    clip.captured()
+                        .map_or(f64::NAN, |date| date.civil_seconds() as f64)
+                })
+                .collect();
+            if unsafe {
+                photosuite_audio_transcript_open(
+                    period.as_ptr(),
+                    pointers.as_ptr(),
+                    dates.as_ptr(),
+                    clips.len(),
+                )
+            } != 0
+            {
+                return Err("Transkriptfenster konnte nicht geöffnet werden.".into());
+            }
+            self.loading = None;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (timeline, group);
+            Err("Transkriptfenster nur unter macOS verfügbar.".into())
+        }
+    }
+
     pub(super) fn close(&mut self) {
         #[cfg(target_os = "macos")]
         {

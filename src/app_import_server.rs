@@ -1,9 +1,6 @@
-//! Local-only HTTP adapter. No media or filesystem access.
+//! Local WLAN TLS listener; the REST adapter owns staged upload handling.
 use axum::{
-    Router,
-    extract::{ConnectInfo, State, connect_info::Connected},
-    http::header,
-    routing::get,
+    extract::connect_info::Connected,
     serve::{IncomingStream, Listener},
 };
 use photosuite_application::app_import::{ConnectionService, Event};
@@ -16,6 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use axum::{
+    Router,
+    extract::{ConnectInfo, State},
+    http::header,
+    routing::get,
+};
+#[cfg(test)]
 pub const PING_PATH: &str = "/api/v1/ping";
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -87,7 +92,7 @@ fn bind_interface(_: &TcpListener, _: Interface) -> Result<(), String> {
     Err("WLAN-Schnittstelle nicht verfügbar".into())
 }
 
-pub struct WlanServer;
+pub struct WlanServer(pub Arc<crate::app_import_upload::ImportService>);
 
 impl ConnectionService for WlanServer {
     fn serve(&self, stop: &AtomicBool, notify: &dyn Fn(Event)) -> Result<(), String> {
@@ -96,7 +101,7 @@ impl ConnectionService for WlanServer {
             .map_err(|error| format!("App Import konnte nicht gestartet werden: {error}"))?;
         bind_interface(&listener, interface)?;
         let mut last_check = Instant::now();
-        run(listener, interface, stop, notify, || {
+        run_secure(listener, interface, stop, notify, self.0.clone(), || {
             if last_check.elapsed() >= Duration::from_secs(1) {
                 last_check = Instant::now();
                 if wifi()? != interface {
@@ -109,11 +114,13 @@ impl ConnectionService for WlanServer {
 }
 
 /// Filter peers before handing sockets to the HTTP server.
+#[cfg(test)]
 struct LocalListener {
     listener: tokio::net::TcpListener,
     interface: Interface,
 }
 
+#[cfg(test)]
 impl Listener for LocalListener {
     type Io = tokio::net::TcpStream;
     type Addr = SocketAddr;
@@ -133,14 +140,16 @@ impl Listener for LocalListener {
 }
 
 #[derive(Clone)]
-struct Peer(SocketAddr);
+pub(crate) struct Peer(pub SocketAddr);
 
+#[cfg(test)]
 impl Connected<IncomingStream<'_, LocalListener>> for Peer {
     fn connect_info(stream: IncomingStream<'_, LocalListener>) -> Self {
         Self(*stream.remote_addr())
     }
 }
 
+#[cfg(test)]
 async fn ping(
     ConnectInfo(peer): ConnectInfo<Peer>,
     State(last_peer): State<Arc<AtomicU32>>,
@@ -157,6 +166,7 @@ async fn ping(
     )
 }
 
+#[cfg(test)]
 fn run(
     listener: TcpListener,
     interface: Interface,
@@ -210,6 +220,125 @@ fn run(
     })
 }
 
+struct SecureListener {
+    listener: tokio::net::TcpListener,
+    interface: Interface,
+    tls: tokio_rustls::TlsAcceptor,
+}
+impl Listener for SecureListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, address) = Listener::accept(&mut self.listener).await;
+            if !matches!(address, SocketAddr::V4(peer) if self.interface.contains(*peer.ip())) {
+                continue;
+            }
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(3), self.tls.accept(stream)).await
+            {
+                return (stream, address);
+            }
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+impl Connected<IncomingStream<'_, SecureListener>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, SecureListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+struct PairingMaterial {
+    config: tokio_rustls::rustls::ServerConfig,
+    token: String,
+    qr: String,
+    #[cfg(test)]
+    certificate: tokio_rustls::rustls::pki_types::CertificateDer<'static>,
+}
+fn pairing_material(address: SocketAddrV4) -> Result<PairingMaterial, String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use tokio_rustls::rustls::{
+        ServerConfig,
+        pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+    };
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec![address.ip().to_string()])
+            .map_err(|_| "TLS-Zertifikat konnte nicht erzeugt werden")?;
+    let fingerprint = format!("{:x}", Sha256::digest(cert.der().as_ref()));
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der())),
+        )
+        .map_err(|_| "TLS konnte nicht eingerichtet werden")?;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| "Sitzungsschlüssel konnte nicht erzeugt werden")?;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
+    let qr = serde_json::json!({"protocol":"photosuite-app-import","version":1,"base_url":format!("https://{address}"),"certificate_sha256":fingerprint,"session_token":token}).to_string();
+    Ok(PairingMaterial {
+        config,
+        token,
+        qr,
+        #[cfg(test)]
+        certificate: cert.der().clone(),
+    })
+}
+fn run_secure(
+    listener: TcpListener,
+    interface: Interface,
+    stop: &AtomicBool,
+    notify: &dyn Fn(Event),
+    service: Arc<crate::app_import_upload::ImportService>,
+    mut check_interface: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let SocketAddr::V4(address) = listener.local_addr().map_err(|e| e.to_string())? else {
+        return Err("IPv4 benötigt".into());
+    };
+    let PairingMaterial {
+        config, token, qr, ..
+    } = pairing_material(address)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let service_for_run = service.clone();
+    let cancel_for_run = cancel.clone();
+    let result = runtime.block_on(async {
+        let listener = SecureListener { listener: tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?, interface, tls: tokio_rustls::TlsAcceptor::from(Arc::new(config)) };
+        let peer = Arc::new(AtomicU32::new(0));
+        let router = crate::app_import_upload::router(crate::app_import_upload::ApiState::new(service_for_run.clone(), token, peer.clone(), cancel_for_run.clone()));
+        if stop.load(Ordering::Relaxed) { return Ok(()); }
+        *service_for_run.pairing.lock().map_err(|_| "Kopplung nicht verfügbar")? = Some(qr);
+        notify(Event::Listening(address));
+        let monitor = async {
+            let mut reported = 0;
+            loop {
+                if stop.load(Ordering::Relaxed) { return Ok(()); }
+                check_interface()?;
+                let current = peer.load(Ordering::Relaxed);
+                if current != 0 && current != reported { reported = current; notify(Event::Ping(current.into())); }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            result = async { axum::serve(listener, router.into_make_service_with_connect_info::<Peer>()).await } => result.map_err(|_| "Verbindungsdienst beendet".into()),
+            result = monitor => result,
+        }
+    });
+    cancel.store(true, Ordering::Relaxed);
+    drop(runtime);
+    if let Ok(mut pairing) = service.pairing.lock() {
+        *pairing = None;
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +346,69 @@ mod tests {
         io::{Read, Write},
         net::TcpStream,
     };
+
+    #[tokio::test]
+    async fn tls_pairing_contains_the_actual_certificate_fingerprint_and_accepts_pinned_client() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            panic!("IPv4")
+        };
+        let material = pairing_material(address).unwrap();
+        let qr: serde_json::Value = serde_json::from_str(&material.qr).unwrap();
+        assert_eq!(
+            qr["certificate_sha256"],
+            format!("{:x}", Sha256::digest(material.certificate.as_ref()))
+        );
+        assert_eq!(qr["base_url"], format!("https://{address}"));
+        assert_eq!(qr["session_token"], material.token);
+        assert_ne!(pairing_material(address).unwrap().token, material.token);
+        let mut roots = RootCertStore::empty();
+        roots.add(material.certificate).unwrap();
+        let client = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let secure = SecureListener {
+            listener,
+            interface: Interface {
+                address: *address.ip(),
+                mask: 0xff000000,
+                index: 1,
+            },
+            tls: tokio_rustls::TlsAcceptor::from(Arc::new(material.config)),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                secure,
+                Router::new().route("/ping", get(|| async { "pong" })),
+            )
+            .await
+            .unwrap();
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(
+                ServerName::IpAddress(std::net::IpAddr::V4(*address.ip()).into()),
+                stream,
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("pong"), "{response}");
+        server.abort();
+    }
 
     #[test]
     fn local_subnet_excludes_other_networks() {

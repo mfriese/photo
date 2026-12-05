@@ -45,6 +45,7 @@ int photosuite_audio_transport_state(unsigned long long session,double *fraction
 int photosuite_audio_control(unsigned long long session,int command,double fraction);
 
 // Main thread. Visits the captured player queue synchronously; pointers are only valid during the call.
+int photosuite_audio_transcript_open(const char *period,const char **paths,const double *dates,size_t count);
 unsigned long long photosuite_audio_transcript_take(void *context,void (*visit)(void *,const char *,double));
 int photosuite_audio_transcript_active(unsigned long long request);
 void photosuite_audio_transcript_publish(unsigned long long request,const unsigned char *text,size_t length,const char *status);

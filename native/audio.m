@@ -164,6 +164,21 @@ static void PSShowTranscripts(NSString *period, NSArray<PSAudioClipViewModel *> 
     [PSTranscript.window makeFirstResponder:PSTranscript.text];
 }
 
+// Open the same viewer from an already filtered gallery timeline without opening playback.
+int photosuite_audio_transcript_open(const char *period,const char **paths,const double *dates,size_t count) {
+    if(![NSThread isMainThread] || !period)return 1;
+    NSMutableArray<PSAudioClipViewModel *> *clips=[NSMutableArray arrayWithCapacity:count];
+    for(size_t i=0;i<count;i++){
+        if(!paths[i])return 1;
+        PSAudioClipViewModel *clip=[PSAudioClipViewModel new];
+        clip.path=PSAudioPath(paths[i]);
+        clip.recordedAt=dates[i];
+        [clips addObject:clip];
+    }
+    PSShowTranscripts([NSString stringWithUTF8String:period] ?: @"Audio",clips);
+    return 0;
+}
+
 unsigned long long photosuite_audio_transcript_take(void *context,
         void (*visit)(void *,const char *,double)) {
     if(![NSThread isMainThread] || !PSTranscript.pendingClips)return 0;

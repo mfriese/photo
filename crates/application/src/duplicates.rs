@@ -16,6 +16,10 @@ pub enum Comparison {
 }
 pub trait DuplicateImages: Send + Sync + 'static {
     fn compare(&self, a: &Path, b: &Path) -> Result<Comparison, String>;
+    /// Conservative app-import association only; never used for deletion.
+    fn similar_for_app_import(&self, _a: &Path, _b: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Revalidate pixels immediately before moving a candidate to the OS Trash.
     fn trash_identical(
         &self,

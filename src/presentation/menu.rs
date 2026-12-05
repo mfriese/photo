@@ -254,7 +254,7 @@ impl Suite {
             Action::Import => self.import_panel.open(self.root.clone()),
             Action::AppImport => {
                 if let Some(root) = self.root.clone() {
-                    self.app_import.open(root);
+                    self.app_import.open(root, &self.services);
                 }
             }
             Action::FindDuplicates => self.duplicate_dialog.open(self.root.clone()),

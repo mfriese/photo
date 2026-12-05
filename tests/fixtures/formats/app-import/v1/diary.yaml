@@ -1,0 +1,8 @@
+version: 1
+id: abcdefab-0000-4000-8000-000000000001
+recorded_at: '2026-12-05T10:30:00+01:00'
+audio_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+photo_sha256: null
+audio: 2026/audio/diary/aud_20261205_103000.m4a
+photo: null
+completed: false

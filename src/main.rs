@@ -1,5 +1,7 @@
+mod app_import_receipts;
 mod app_import_server;
 mod app_import_ui;
+mod app_import_upload;
 mod application_icon;
 mod date_correction_fs;
 mod diagnostics;

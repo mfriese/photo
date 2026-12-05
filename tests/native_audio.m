@@ -295,6 +295,23 @@ int main(int argc,char **argv) {
         photosuite_audio_transcript_close();
         assert(!photosuite_audio_transcript_active(newTranscriptRequest));
 
+        // The gallery supplies its already filtered clips without altering the player.
+        const char *directPaths[]={paths[0]};
+        double directDates[]={123456.};
+        assert(photosuite_audio_transcript_open("Auswahl",directPaths,directDates,1)==0);
+        assert(PSTranscript.pendingClips.count==1);
+        assert([PSTranscript.pendingClips[0].path isEqualToString:PSAudioPath(paths[0])]);
+        assert(PSTranscript.pendingClips[0].recordedAt==directDates[0]);
+        transcriptCount=0;
+        unsigned long long directRequest=photosuite_audio_transcript_take(&transcriptCount,countTranscriptClip);
+        assert(directRequest!=0 && transcriptCount==1);
+        assert(compact.transport.player.currentItem==retained);
+        assert(photosuite_audio_transcript_open("Leere Auswahl",NULL,NULL,0)==0);
+        transcriptCount=0;
+        assert(photosuite_audio_transcript_take(&transcriptCount,countTranscriptClip)!=0 && transcriptCount==0);
+        photosuite_audio_transcript_close();
+
+
         assert(compact.transport.player.currentItem==retained&&compact.transport.wantsPlay);
         assert(photosuite_audio_control(embedded,5,1)==0);
         assert(compact.category==1&&!compact.transport.wantsPlay&&compact.timeline.clips.count==2);

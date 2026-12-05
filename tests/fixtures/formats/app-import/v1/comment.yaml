@@ -1,0 +1,8 @@
+version: 1
+id: abcdefab-0000-4000-8000-000000000002
+recorded_at: '2026-12-05T10:30:00+01:00'
+audio_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+photo_sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+audio: 2026/audio/comments/com_20261205_103000.m4a
+photo: 2024/03/img_20240312_143200.jpg
+completed: true

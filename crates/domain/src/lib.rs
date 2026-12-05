@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod capture_time;
 pub use capture_time::{CaptureTime, DateSource, PhotoImportLayout};
+pub mod app_import;
 pub mod audio_edit;
 pub mod commands;
 pub mod comments;
